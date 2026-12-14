@@ -4,6 +4,11 @@ target_link_libraries(test_enumerating_devices uvc)
 
 add_test(NAME test_enumerating_devices COMMAND test_enumerating_devices)
 
+add_executable(test_neon_scr test-neon-scr.c)
+target_link_libraries(test_neon_scr PRIVATE uvc)
+add_test(NAME test_neon_scr COMMAND test_neon_scr)
+set_tests_properties(test_neon_scr PROPERTIES LABELS "offline")
+
 if(APPLE)
   add_executable(test_mach_time test-mach-time.c)
   target_include_directories(test_mach_time PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)

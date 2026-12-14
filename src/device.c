@@ -333,8 +333,13 @@ uvc_error_t uvc_open(
   if (ret != UVC_SUCCESS)
     goto fail;
 
-  libusb_get_device_descriptor(dev->usb_dev, &desc);
-  internal_devh->is_isight = (desc.idVendor == 0x05ac && desc.idProduct == 0x8501);
+  if (libusb_get_device_descriptor(dev->usb_dev, &desc) == LIBUSB_SUCCESS)
+  {
+    internal_devh->is_isight = (desc.idVendor == 0x05ac && desc.idProduct == 0x8501);
+    /* A later uvc_open_subdevice() can change dev->subdevice. */
+    internal_devh->neon_scr_quirk = neon_scr_quirk(
+        &desc, dev->subdevice, internal_devh->info->ctrl_if.dwClockFrequency);
+  }
 
   if (internal_devh->info->ctrl_if.bEndpointAddress)
   {

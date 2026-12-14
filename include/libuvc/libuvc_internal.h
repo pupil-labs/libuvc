@@ -15,8 +15,8 @@
 #include "utlist.h"
 
 #define DEBUG_PTS_LEN (60 * 200)
-/** Converts an unaligned four-byte little-endian integer into an int32 */
-#define DW_TO_INT(p) ((p)[0] | ((p)[1] << 8) | ((p)[2] << 16) | ((p)[3] << 24))
+/** Converts an unaligned four-byte little-endian integer into a uint32 */
+#define DW_TO_INT(p) ((p)[0] | ((p)[1] << 8) | ((p)[2] << 16) | ((uint32_t)(p)[3] << 24))
 /** Converts an unaligned two-byte little-endian integer into an int16 */
 #define SW_TO_SHORT(p) ((p)[0] | ((p)[1] << 8))
 /** Converts an int16 into an unaligned two-byte little-endian integer */
@@ -242,6 +242,11 @@ struct uvc_stream_handle {
   uint32_t seq, hold_seq;
   uint32_t pts, hold_pts;
   uint32_t last_scr, hold_last_scr;
+  /** Collect both SCR interpretations until a complete Neon 2 frame arrives. */
+  struct {
+    uint8_t enabled, anchored, fields;
+    uint8_t raw[6];
+  } neon_scr;
   size_t got_bytes, hold_bytes;
   uint8_t *outbuf, *holdbuf;
   pthread_mutex_t cb_mutex;
@@ -276,6 +281,16 @@ struct uvc_stream_handle {
   uint64_t corrected_clock_freq;
 };
 
+#define NEON_CLOCK_HZ 90000000U
+
+static inline int neon_scr_quirk(const struct libusb_device_descriptor *desc,
+                                 int subdevice, uint32_t hz)
+{
+  return desc->idVendor == 0x16d0 && desc->idProduct == 0x146c &&
+         desc->bcdDevice == 0x0021 && (subdevice == 0 || subdevice == 1) &&
+         hz == NEON_CLOCK_HZ;
+}
+
 /** Handle on an open UVC device
  *
  * @todo move most of this into a uvc_device struct?
@@ -298,6 +313,8 @@ struct uvc_device_handle {
   uvc_stream_handle_t *streams;
   /** Whether the camera is an iSight that sends one header per frame */
   uint8_t is_isight;
+  /** Whether the opened subdevice may put SOF before STC in the SCR. */
+  uint8_t neon_scr_quirk;
   uint32_t claimed;
 };
 

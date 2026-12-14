@@ -482,6 +482,48 @@ uvc_error_t uvc_probe_stream_ctrl(
   return UVC_SUCCESS;
 }
 
+/* The affected Neon 2 firmware writes SOF16/STC32 instead of STC32/SOF16.
+ * Check both layouts against the frame PTS, including when PTS and SCR are
+ * in different packets. SOF uses 11 bits. The observed STC precedes PTS by
+ * at most one USB microframe plus a 1 us tolerance at 90 MHz. */
+static int neon_decode_scr(uvc_stream_handle_t *s)
+{
+  const uint8_t *raw = s->neon_scr.raw;
+  const uint32_t limit = NEON_CLOCK_HZ / 8000 + NEON_CLOCK_HZ / 1000000;
+  uint32_t standard = DW_TO_INT(raw);
+  uint32_t reversed = DW_TO_INT(raw + 2);
+  int stc_first = SW_TO_SHORT(raw + 4) < 2048 && s->pts - standard <= limit;
+  int sof_first = SW_TO_SHORT(raw) < 2048 && s->pts - reversed <= limit;
+  if ((!stc_first && !sof_first) || (stc_first && sof_first && standard != reversed))
+    return 0;
+  s->last_scr = stc_first ? standard : reversed;
+  return 1;
+}
+
+/* Gate only the first clock reference. Once anchored, let the normal
+ * timestamp code handle PTS rollover and frames with missing fields. */
+static int prepare_frame_clock(uvc_stream_handle_t *s)
+{
+  if (!s->neon_scr.enabled)
+    return 1;
+
+  int valid = s->neon_scr.fields == (UVC_STREAM_PTS | UVC_STREAM_SCR) &&
+              neon_decode_scr(s);
+  s->neon_scr.fields = 0;
+  if (!valid)
+    s->last_scr = 0;
+  if (!s->neon_scr.anchored)
+  {
+    /* The initial clock calculation assumes STC and PTS share an epoch.
+     * Defer the anchor if the two straddle the 32-bit boundary. */
+    s->frame_ts_us = 0;
+    if (!valid || s->pts < s->last_scr)
+      return 0;
+    s->neon_scr.anchored = 1;
+  }
+  return 1;
+}
+
 /** @internal
  * @brief Swap the working buffer with the presented buffer and notify consumers
  */
@@ -693,7 +735,8 @@ void _uvc_process_payload(uvc_stream_handle_t *strmh, uint8_t *payload, size_t p
 
     if (strmh->fid != (header_info & 1) && strmh->got_bytes != 0)
     {
-      _uvc_populate_frame_ts_us(strmh, packet_id);
+      if (prepare_frame_clock(strmh))
+        _uvc_populate_frame_ts_us(strmh, packet_id);
       /* The frame ID bit was flipped, but we have image data sitting
          around from prior transfers. This means the camera didn't send
          an EOF for the last transfer of the previous frame. */
@@ -702,6 +745,12 @@ void _uvc_process_payload(uvc_stream_handle_t *strmh, uint8_t *payload, size_t p
 
     if (strmh->fid > -1 && (strmh->fid != (header_info & 1)))
     {
+      /* A header-only frame does not trigger a buffer swap. */
+      if (strmh->neon_scr.enabled)
+      {
+        strmh->neon_scr.fields = 0;
+        strmh->pts = strmh->last_scr = 0;
+      }
       strmh->frame_xfer_len_mf = 0;
     }
     if (strmh->frame_xfer_len_mf > -1)
@@ -709,6 +758,20 @@ void _uvc_process_payload(uvc_stream_handle_t *strmh, uint8_t *payload, size_t p
       strmh->frame_xfer_len_mf++;
     }
     strmh->fid = header_info & 1;
+
+    /* Never read a truncated timing field from the image payload. */
+    size_t scr_offset = (header_info & UVC_STREAM_PTS) ? 6 : 2;
+    if (header_len < 6)
+      header_info &= ~UVC_STREAM_PTS;
+    if (header_len < scr_offset + 6)
+      header_info &= ~UVC_STREAM_SCR;
+
+    if (strmh->neon_scr.enabled)
+    {
+      strmh->neon_scr.fields |= header_info & (UVC_STREAM_PTS | UVC_STREAM_SCR);
+      if (header_info & UVC_STREAM_SCR)
+        memcpy(strmh->neon_scr.raw, payload + scr_offset, sizeof(strmh->neon_scr.raw));
+    }
 
     if (header_info & (1 << 2))
     {
@@ -731,7 +794,8 @@ void _uvc_process_payload(uvc_stream_handle_t *strmh, uint8_t *payload, size_t p
 
     if (header_info & (1 << 1))
     {
-      _uvc_populate_frame_ts_us(strmh, packet_id);
+      if (prepare_frame_clock(strmh))
+        _uvc_populate_frame_ts_us(strmh, packet_id);
       /* The EOF bit is set, so publish the complete frame */
       _uvc_swap_buffers(strmh);
     }
@@ -1107,6 +1171,9 @@ uvc_error_t uvc_stream_start(
   /* A VS interface uses isochronous transfers iff it has multiple altsettings.
    * (UVC 1.5: 2.4.3. VideoStreaming Interface) */
   isochronous = interface->num_altsetting > 1;
+  strmh->neon_scr.enabled = isochronous && strmh->devh->neon_scr_quirk &&
+                            ctrl->dwClockFrequency == NEON_CLOCK_HZ;
+  strmh->neon_scr.fields = strmh->neon_scr.anchored = 0;
 
   if (isochronous)
   {
