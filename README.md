@@ -25,18 +25,17 @@ The documentation for `libuvc` can currently be found at https://int80k.com/libu
 
 ### Frame timestamps
 
-`uvc_frame_t.capture_time` estimates host monotonic time. The first PTS anchors
-the stream using host transfer timing and the device clock in SCR when available.
-Frame spacing uses the negotiated `dwClockFrequency`. Clock drift accumulates
-over time. Missing or implausible PTS values can produce interpolated times.
-Before the clock starts, `capture_time` is zero.
+`uvc_frame_t.capture_time` estimates host monotonic time. It is zero until the
+first presentation timestamp (PTS). Frame spacing follows the device counter
+across wraps. Missing or implausible PTS values are interpolated.
 
-For external synchronization, check `frame->has_pts` before using `frame->pts`.
-This is the raw 32-bit device counter, including zero and wraparound. Presence
-does not guarantee plausibility. The raw value is never interpolated.
-
-Rebuild native clients against libuvc 0.2.0. The new fields can change the
-size of `uvc_frame_t` on 32-bit targets. Zero-initialize caller-supplied frames.
+When the camera supplies source clock references (SCR), libuvc estimates drift
+from packet timing and the difference between PTS and the device clock in SCR.
+It takes the first median after 0.5 seconds, then uses 2-second windows during
+startup and 10-second windows once the history is full. Corrections affect
+future frame intervals only and are limited to 250 ppm. Without SCR, the
+stream starts at the negotiated clock rate and retains the last estimated
+rate if SCR stops. USB and camera latency can leave a fixed offset.
 
 Run the timestamp tests from the project root without connecting a camera.
 

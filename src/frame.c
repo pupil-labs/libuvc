@@ -125,7 +125,9 @@ uvc_error_t uvc_duplicate_frame(uvc_frame_t *in, uvc_frame_t *out)
   out->height = in->height;
   out->frame_format = in->frame_format;
   out->step = in->step;
-  uvc_copy_frame_metadata(in, out);
+  out->sequence = in->sequence;
+  out->capture_time = in->capture_time;
+  out->source = in->source;
 
   memcpy(out->data, in->data, in->data_bytes);
 
@@ -184,7 +186,9 @@ uvc_error_t uvc_yuyv2rgb(uvc_frame_t *in, uvc_frame_t *out)
   out->height = in->height;
   out->frame_format = UVC_FRAME_FORMAT_RGB;
   out->step = in->width * 3;
-  uvc_copy_frame_metadata(in, out);
+  out->sequence = in->sequence;
+  out->capture_time = in->capture_time;
+  out->source = in->source;
 
   uint8_t *pyuv = in->data;
   uint8_t *prgb = out->data;
@@ -241,7 +245,9 @@ uvc_error_t uvc_yuyv2bgr(uvc_frame_t *in, uvc_frame_t *out)
   out->height = in->height;
   out->frame_format = UVC_FRAME_FORMAT_BGR;
   out->step = in->width * 3;
-  uvc_copy_frame_metadata(in, out);
+  out->sequence = in->sequence;
+  out->capture_time = in->capture_time;
+  out->source = in->source;
 
   uint8_t *pyuv = in->data;
   uint8_t *pbgr = out->data;
@@ -281,7 +287,9 @@ uvc_error_t uvc_yuyv2y(uvc_frame_t *in, uvc_frame_t *out)
   out->height = in->height;
   out->frame_format = UVC_FRAME_FORMAT_GRAY8;
   out->step = in->width;
-  uvc_copy_frame_metadata(in, out);
+  out->sequence = in->sequence;
+  out->capture_time = in->capture_time;
+  out->source = in->source;
 
   uint8_t *pyuv = in->data;
   uint8_t *py = out->data;
@@ -321,7 +329,9 @@ uvc_error_t uvc_yuyv2uv(uvc_frame_t *in, uvc_frame_t *out)
   out->height = in->height;
   out->frame_format = UVC_FRAME_FORMAT_GRAY8;
   out->step = in->width;
-  uvc_copy_frame_metadata(in, out);
+  out->sequence = in->sequence;
+  out->capture_time = in->capture_time;
+  out->source = in->source;
 
   uint8_t *pyuv = in->data;
   uint8_t *puv = out->data;
@@ -377,7 +387,9 @@ uvc_error_t uvc_uyvy2rgb(uvc_frame_t *in, uvc_frame_t *out)
   out->height = in->height;
   out->frame_format = UVC_FRAME_FORMAT_RGB;
   out->step = in->width * 3;
-  uvc_copy_frame_metadata(in, out);
+  out->sequence = in->sequence;
+  out->capture_time = in->capture_time;
+  out->source = in->source;
 
   uint8_t *pyuv = in->data;
   uint8_t *prgb = out->data;
@@ -433,7 +445,9 @@ uvc_error_t uvc_uyvy2bgr(uvc_frame_t *in, uvc_frame_t *out)
   out->height = in->height;
   out->frame_format = UVC_FRAME_FORMAT_BGR;
   out->step = in->width * 3;
-  uvc_copy_frame_metadata(in, out);
+  out->sequence = in->sequence;
+  out->capture_time = in->capture_time;
+  out->source = in->source;
 
   uint8_t *pyuv = in->data;
   uint8_t *pbgr = out->data;

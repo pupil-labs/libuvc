@@ -58,8 +58,6 @@ static int64_t frame(int flags, uint32_t pts, uint32_t scr, int64_t elapsed_us)
   uint32_t seq = stream.seq;
   packet(flags | EOF_BIT | (seq & 1), pts, scr, start + transport_us + elapsed_us);
   CHECK(stream.hold_seq == seq);
-  CHECK(stream.hold_has_pts == !!(flags & PTS));
-  if (flags & PTS) CHECK(stream.hold_pts == pts);
   return stream.hold_frame_ts_us - start;
 }
 
@@ -100,7 +98,7 @@ static void headers(void)
   uint8_t truncated[13] = {2, 1 | BOTH | EOF_BIT, 1, 2, 3, 4};
   stream.transfer_time_us = start;
   _uvc_process_payload(&stream, truncated, sizeof(truncated), 0);
-  CHECK(stream.hold_frame_ts_us == 0 && !stream.hold_has_pts);
+  CHECK(stream.hold_frame_ts_us == 0);
   packet(PTS, 48000000, 0, start);
   packet(SCR, 0, 48000000, start);
   packet(1, 0, 0, start + 1125);
@@ -121,54 +119,10 @@ static void headers(void)
   _uvc_process_payload(&stream, header_only, sizeof(header_only), 0);
   packet(1 | EOF_BIT, 0, 0, start);
   CHECK(stream.hold_frame_ts_us == 0);
-  CHECK(!stream.hold_has_pts && stream.hold_last_scr == 0);
+  CHECK(stream.hold_pts == 0 && stream.hold_last_scr == 0);
   _uvc_process_payload(&stream, header_only, sizeof(header_only), 0);
   packet(EOF_BIT, 0, 0, start + 10000);
-  CHECK(stream.hold_has_pts && stream.hold_pts == 1 && stream.hold_last_scr == 2);
-  teardown();
-}
-
-static void raw_pts(void)
-{
-  uvc_frame_desc_t desc = {0};
-  uvc_format_desc_t format = {0};
-  uvc_streaming_interface_t iface = {0};
-  uvc_device_info_t info = {0};
-  desc.wWidth = desc.wHeight = 1;
-  format.frame_descs = &desc;
-  iface.format_descs = &format;
-  info.stream_ifs = &iface;
-  device.info = &info;
-
-  setup(48000000, 100000);
-  stream.running = 1;
-  stream.frame_format = UVC_FRAME_FORMAT_YUYV;
-  uvc_frame_t *copy = uvc_allocate_frame(0);
-  uvc_frame_t *gray = uvc_allocate_frame(0);
-  CHECK(copy && gray);
-  /* PTS on the first packet only. Include a repeated value, then no PTS. */
-  const uint32_t values[] = {0u - 480000, 0, 0, 960000, 0};
-  for (unsigned i = 0; i < sizeof(values) / sizeof(*values); ++i) {
-    int fid = stream.seq & 1;
-    int present = i != 4;
-    int64_t arrival = start + transport_us + 125 + i * 10000;
-    packet(fid | (present ? PTS : 0), values[i], 0, arrival);
-    packet(fid | EOF_BIT, 0, 0, arrival);
-    uvc_frame_t *f = NULL;
-    CHECK(uvc_stream_get_frame(&stream, &f, -1) == UVC_SUCCESS);
-    CHECK(f && f->sequence == i + 1);
-    CHECK(f->has_pts == present && f->pts == values[i]);
-    CHECK(f->capture_time.tv_sec * INT64_C(1000000) + f->capture_time.tv_usec
-          == start + i * 10000);
-    CHECK(uvc_duplicate_frame(f, copy) == UVC_SUCCESS);
-    CHECK(uvc_yuyv2y(copy, gray) == UVC_SUCCESS);
-    CHECK(copy->has_pts == present && copy->pts == values[i]);
-    CHECK(gray->has_pts == present && gray->pts == values[i]);
-  }
-  uvc_free_frame(copy);
-  uvc_free_frame(gray);
-  free(stream.frame.data);
-  device.info = NULL;
+  CHECK(stream.hold_pts == 1 && stream.hold_last_scr == 2);
   teardown();
 }
 
@@ -249,25 +203,51 @@ static void check_recovery(int ppm, uint32_t missing_frames, int recovery_step_u
   for (uint32_t i = 0; i < 90000; ++i) {
     uint32_t p = 48000000u + i * (actual_hz / 100);
     int missing = i >= 34000 && i < resume;
-    int64_t current = frame(missing ? SCR : BOTH, p, p, (int64_t)i * 10000);
+    int64_t current = frame(missing ? SCR : PTS, p, p, (int64_t)i * 10000);
     int64_t expected = i == resume ? recovery_step_us : 10000;
     if (i) CHECK(llabs(current - previous - expected) <= 1);
     previous = current;
   }
+  CHECK(!stream.clock.points);
   teardown();
 }
 
-static void nominal_rate(void)
+static void calibration(void)
 {
-  /* A +100 ppm device advances 1 us extra per frame, even after six minutes. */
-  setup(48000000, 100000);
-  for (uint32_t i = 0; i < 90000; ++i) {
-    uint32_t p = i * 480048u;
-    CHECK(frame(BOTH, p, p, (int64_t)i * 10000) == (int64_t)i * 10001);
-  }
-  teardown();
   check_recovery(-25, 4000, 9000);
   check_recovery(-100, 12000, 10000);
+
+  /* The first callback is late. Correct it gradually, even if SCR stops
+   * just after the first window. PTS-only frames must not extend the slew. */
+  setup(48000000, 100000);
+  int64_t previous = 0;
+  for (uint32_t i = 0; i < 3000; ++i) {
+    uint32_t p = i * 480000u;
+    int64_t capture = i * 10000;
+    int64_t current = frame(i <= 50 ? BOTH : PTS, p, p, capture + (i ? 0 : 400));
+    if (i <= 50) CHECK(current == capture + 400);
+    if (i) CHECK(llabs(current - previous - 10000) <= 3);
+    if (i >= 250) CHECK(current == capture);
+    previous = current;
+  }
+  teardown();
+
+  /* Changing packet positions and signed SCR deltas must not look like drift. */
+  for (int ppm = -50; ppm <= 50; ppm += 100) {
+    setup(48000000, 100000);
+    for (uint32_t i = 0; i < 12000; ++i) {
+      uint32_t p = i * (480000 + 48 * ppm / 100);
+      int64_t capture = i * 10000;
+      int extra = (i / 1000) % 8;
+      int offset = (int)(i % 5) * 50 - 100;
+      stream.packets_per_iso_xfer = transport_us / 125 - 1 + extra;
+      int64_t current = frame(BOTH, p, p - offset * 48, capture + extra * 125 - offset);
+      if (i) CHECK(llabs(current - previous - 10000) <= 4);
+      if (i > 3100) CHECK(llabs(current - capture) <= 3);
+      previous = current;
+    }
+    teardown();
+  }
 }
 
 static void simulate(unsigned hz, unsigned fps, int ppm, unsigned hours)
@@ -277,6 +257,7 @@ static void simulate(unsigned hz, unsigned fps, int ppm, unsigned hours)
   uint32_t seed = 0x5eed1234;
   int64_t previous = 0, last_capture = 0, arrival = -1;
   int64_t max_step_error = 0, max_phase_error = 0, last_good = 0;
+  int64_t startup_error = 0;
   setup(hz, (10000000 + fps / 2) / fps);
   for (unsigned i = 0; i < length; ++i) {
     unsigned phase = i % 997;
@@ -293,23 +274,22 @@ static void simulate(unsigned hz, unsigned fps, int ppm, unsigned hours)
       scheduled += 25000;
     arrival = scheduled > arrival ? scheduled : arrival + 100;
     int64_t current = frame(missing ? SCR : BOTH, wire, p, arrival);
-    int64_t nominal = ((int64_t)i * (1000000 + ppm) + fps / 2) / fps;
-    int64_t phase_error = llabs(current - nominal);
-    if (phase_error > max_phase_error) max_phase_error = phase_error;
     int64_t step = current - previous;
     int64_t error = llabs(step - (capture - last_capture));
     if (error > max_step_error) max_step_error = error;
+    int64_t *peak = capture < 31000000 ? &startup_error : &max_phase_error;
+    if (llabs(current - capture) > *peak) *peak = llabs(current - capture);
     if (i) CHECK(step > 0);
-    int64_t drift_100ppm = (capture - last_good + 9999) / 10000;
-    CHECK(error <= 4 + drift_100ppm);
+    int64_t drift_bound = ((capture - last_good) * 350 + 999999) / 1000000;
+    CHECK(error <= 4 + drift_bound);
     if (!missing && wire == p) last_good = capture;
     previous = current;
     last_capture = capture;
   }
   printf("%u Hz, %u fps, %+d ppm: max step error %" PRId64
-         " us, max error from nominal conversion %" PRId64 " us\n",
-         hz, fps, ppm, max_step_error, max_phase_error);
-  CHECK(max_phase_error <= 10);
+         " us, max startup error %" PRId64 " us, max settled error %" PRId64 " us\n",
+         hz, fps, ppm, max_step_error, startup_error, max_phase_error);
+  CHECK(startup_error <= 1000 && max_phase_error <= 1000);
   teardown();
 }
 
@@ -337,8 +317,7 @@ int main(int argc, char **argv)
   else if (!strcmp(argv[1], "missing")) missing();
   else if (!strcmp(argv[1], "corrupt")) corrupt();
   else if (!strcmp(argv[1], "delayed")) delayed();
-  else if (!strcmp(argv[1], "nominal")) nominal_rate();
-  else if (!strcmp(argv[1], "raw_pts")) raw_pts();
+  else if (!strcmp(argv[1], "calibration")) calibration();
   else if (!strcmp(argv[1], "long")) long_run();
   else return 2;
   return 0;

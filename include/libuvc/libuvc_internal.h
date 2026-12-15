@@ -225,21 +225,25 @@ typedef struct uvc_device_info {
 
 #define LIBUVC_XFER_BUF_SIZE	( 16 * 1024 * 1024 )
 
-static inline void uvc_copy_frame_metadata(const uvc_frame_t *in, uvc_frame_t *out)
-{
-  out->sequence = in->sequence;
-  out->capture_time = in->capture_time;
-  out->source = in->source;
-  out->has_pts = in->has_pts;
-  out->pts = in->pts;
-}
+#define UVC_CLOCK_SAMPLES 2048  /* 10 seconds at 200 fps */
+#define UVC_CLOCK_POINTS 7
+
+struct uvc_clock_point {
+  int64_t device_us;
+  double offset_us;
+};
 
 struct uvc_frame_clock {
   int initialized;
   uint32_t last_pts;
   int64_t last_host_us, last_frame_us;
-  int64_t origin_us, ticks;
+  int64_t origin_us, ticks, pivot_us;
   int64_t smoothed_delay_us;
+  double rate, slew;
+  int64_t window_start_us, elapsed_sum;
+  unsigned samples, points;
+  double offsets[UVC_CLOCK_SAMPLES];
+  struct uvc_clock_point history[UVC_CLOCK_POINTS];
 };
 
 struct uvc_stream_handle {
@@ -257,7 +261,6 @@ struct uvc_stream_handle {
   int8_t fid;
   uint32_t seq, hold_seq;
   uint32_t pts, hold_pts;
-  uint8_t hold_has_pts;
   uint32_t last_scr, hold_last_scr;
   size_t got_bytes, hold_bytes;
   uint8_t *outbuf, *holdbuf;

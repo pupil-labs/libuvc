@@ -150,7 +150,9 @@ uvc_error_t uvc_mjpeg2rgb(uvc_frame_t *in, uvc_frame_t *out)
   out->height = in->height;
   out->frame_format = UVC_FRAME_FORMAT_RGB;
   out->step = in->width * 3;
-  uvc_copy_frame_metadata(in, out);
+  out->sequence = in->sequence;
+  out->capture_time = in->capture_time;
+  out->source = in->source;
 
   dinfo.err = jpeg_std_error(&jerr.super);
   jerr.super.error_exit = _error_exit;

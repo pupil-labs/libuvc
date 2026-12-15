@@ -501,7 +501,6 @@ void _uvc_swap_buffers(uvc_stream_handle_t *strmh)
   strmh->outbuf = tmp_buf;
   strmh->hold_last_scr = strmh->last_scr;
   strmh->hold_pts = strmh->pts;
-  strmh->hold_has_pts = strmh->has_pts;
   strmh->hold_seq = strmh->seq;
   strmh->hold_frame_ts_us = strmh->frame_ts_us;
 
@@ -563,6 +562,88 @@ void get_precise_timestamp(int64_t *ts)
 #endif
 }
 
+#define CLOCK_WINDOW_US (10 * MILLION)
+
+static int compare_double(const void *a, const void *b)
+{
+  double x = *(const double *)a, y = *(const double *)b;
+  return (x > y) - (x < y);
+}
+
+static double median(double *values, unsigned count)
+{
+  qsort(values, count, sizeof(*values), compare_double);
+  return (values[(count - 1) / 2] + values[count / 2]) / 2;
+}
+
+static double limit_rate(double rate)
+{
+  const double limit = 250e-6;
+  return rate < -limit ? -limit : rate > limit ? limit : rate;
+}
+
+static int64_t clock_window_us(unsigned points)
+{
+  /* Fill the rate history quickly before switching to longer windows. */
+  if (!points)
+    return MILLION / 2;
+  return points < UVC_CLOCK_POINTS ? 2 * MILLION : CLOCK_WINDOW_US;
+}
+
+/* Fit host minus nominal device time. A delayed transfer should have little
+ * influence on a window, and one bad window should not set the clock rate. */
+static void update_clock(struct uvc_frame_clock *c, int64_t device_us,
+                         int64_t observed_us, int64_t frame_us)
+{
+  if (!c->samples || device_us - c->window_start_us > 2 * CLOCK_WINDOW_US)
+  {
+    c->window_start_us = device_us;
+    c->elapsed_sum = c->samples = 0;
+  }
+  int64_t elapsed = device_us - c->window_start_us;
+  if (c->samples < UVC_CLOCK_SAMPLES)
+  {
+    c->offsets[c->samples++] = observed_us - device_us;
+    c->elapsed_sum += elapsed;
+  }
+  if (elapsed < clock_window_us(c->points) || c->samples < 3)
+    return;
+
+  struct uvc_clock_point *p = c->history;
+  if (c->points == UVC_CLOCK_POINTS)
+  {
+    c->points--;
+    memmove(p, p + 1, c->points * sizeof(*p));
+  }
+  p[c->points].device_us = c->window_start_us + c->elapsed_sum / c->samples;
+  p[c->points].offset_us = median(c->offsets, c->samples);
+  c->points++;
+  c->samples = 0;
+
+  double slopes[UVC_CLOCK_POINTS * (UVC_CLOCK_POINTS - 1) / 2];
+  unsigned count = 0;
+  for (unsigned i = 0; i < c->points; ++i)
+    for (unsigned j = i + 1; j < c->points; ++j)
+    {
+      int64_t dt = p[j].device_us - p[i].device_us;
+      if (dt > 3 * MILLION)
+        slopes[count++] = (p[j].offset_us - p[i].offset_us) / dt;
+    }
+  if (count)
+    c->rate = limit_rate(median(slopes, count));
+
+  double projected[UVC_CLOCK_POINTS];
+  for (unsigned i = 0; i < c->points; ++i)
+    projected[i] = p[i].offset_us + c->rate * (device_us - p[i].device_us);
+
+  /* Pivot at the timestamp already assigned. Ease into the startup median
+   * without buffering frames. Stop slewing even if SCR subsequently vanishes. */
+  c->origin_us = frame_us - device_us;
+  c->pivot_us = device_us;
+  double error = median(projected, c->points) - c->origin_us;
+  c->slew = limit_rate(c->rate + error / clock_window_us(c->points)) - c->rate;
+}
+
 static int64_t elapsed_ticks(const uvc_stream_handle_t *s, int64_t elapsed_us)
 {
   const int64_t wrap = INT64_C(1) << 32;
@@ -585,28 +666,42 @@ void _uvc_populate_frame_ts_us(uvc_stream_handle_t *s, int packet_id)
     return;
   }
 
+  /* Interpolation leaves the last measured PTS and calibration untouched. */
+  if (!s->has_pts)
+  {
+    s->frame_ts_us = s->hold_frame_ts_us + period;
+    return;
+  }
+
+  /* Use the same packet position and signed PTS-STC delta at startup and
+   * during calibration. Both device counters can wrap inside a frame. */
+  int64_t transfer_us = s->packets_per_iso_xfer
+      ? (s->frame_xfer_len_mf + s->packets_per_iso_xfer - packet_id) * 125LL : 0;
+  int64_t offset = s->has_scr ? (uint32_t)(s->pts - s->last_scr) : 0;
+  if (offset > INT32_MAX)
+    offset -= INT64_C(1) << 32;
+  int64_t observed_us = s->transfer_time_us - transfer_us + get_dev_time_us(s, offset);
+  int64_t device_us = 0;
   if (!c->initialized)
   {
-    int64_t transfer_us = s->packets_per_iso_xfer
-        ? (s->frame_xfer_len_mf + s->packets_per_iso_xfer - packet_id) * 125LL : 0;
-    int64_t offset = s->has_scr ? (uint32_t)(s->pts - s->last_scr) : 0;
-    if (offset > INT32_MAX)
-      offset -= INT64_C(1) << 32;
-    c->smoothed_delay_us = transfer_us - get_dev_time_us(s, offset);
-    c->origin_us = s->transfer_time_us - c->smoothed_delay_us;
+    c->smoothed_delay_us = s->transfer_time_us - observed_us;
+    c->origin_us = observed_us;
     s->frame_ts_us = c->origin_us;
     c->initialized = 1;
   }
   else
   {
-    /* Interpolation leaves the last measured PTS untouched. */
     s->frame_ts_us = s->hold_frame_ts_us + period;
-    if (!s->has_pts)
-      return;
 
     int64_t elapsed = s->transfer_time_us - c->last_host_us;
     int64_t ticks = elapsed_ticks(s, elapsed);
-    int64_t candidate = c->origin_us + get_dev_time_us(s, c->ticks + ticks);
+    device_us = get_dev_time_us(s, c->ticks + ticks);
+    int64_t dt = device_us - c->pivot_us;
+    int64_t window = clock_window_us(c->points);
+    int64_t slew_us = dt < window ? dt : window;
+    double correction = c->rate * dt + c->slew * slew_us;
+    int64_t candidate = c->origin_us + device_us +
+        (int64_t)(correction + (correction < 0 ? -0.5 : 0.5));
     int64_t step = candidate - s->hold_frame_ts_us;
     if (step <= 0 || step < period / 2)
     {
@@ -640,6 +735,9 @@ void _uvc_populate_frame_ts_us(uvc_stream_handle_t *s, int packet_id)
   int64_t error = c->last_host_us - c->last_frame_us - c->smoothed_delay_us;
   if (llabs(error) <= MILLION)
     c->smoothed_delay_us += (error > period ? period : error) / 64;
+
+  if (s->has_scr && llabs(observed_us - s->frame_ts_us) <= MILLION)
+    update_clock(c, device_us, observed_us, s->frame_ts_us);
 }
 
 /** @internal
@@ -1110,7 +1208,6 @@ uvc_error_t uvc_stream_start(
   strmh->got_bytes = 0;
   clear_frame_timing(strmh);
   strmh->hold_pts = 0;
-  strmh->hold_has_pts = 0;
   strmh->frame_ts_us = strmh->hold_frame_ts_us = 0;
   strmh->frame_xfer_len_mf = strmh->packets_per_iso_xfer = 0;
   memset(&strmh->clock, 0, sizeof(strmh->clock));
@@ -1429,8 +1526,6 @@ void _uvc_populate_frame(uvc_stream_handle_t *strmh)
   }
 
   frame->sequence = strmh->hold_seq;
-  frame->has_pts = strmh->hold_has_pts;
-  frame->pts = strmh->hold_pts;
   frame->capture_time.tv_sec = strmh->hold_frame_ts_us / MILLION;
   frame->capture_time.tv_usec = strmh->hold_frame_ts_us - frame->capture_time.tv_sec * MILLION;
   if (frame->data_bytes < strmh->hold_bytes)
