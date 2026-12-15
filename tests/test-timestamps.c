@@ -114,6 +114,17 @@ static void headers(void)
   _uvc_process_payload(&stream, short_scr, sizeof(short_scr), 0);
   CHECK(stream.hold_frame_ts_us == start);
   teardown();
+
+  setup(48000000, 100000);
+  uint8_t header_only[12] = {12, BOTH, 1, 0, 0, 0, 2};
+  _uvc_process_payload(&stream, header_only, sizeof(header_only), 0);
+  packet(1 | EOF_BIT, 0, 0, start);
+  CHECK(stream.hold_frame_ts_us == 0);
+  CHECK(stream.hold_pts == 0 && stream.hold_last_scr == 0);
+  _uvc_process_payload(&stream, header_only, sizeof(header_only), 0);
+  packet(EOF_BIT, 0, 0, start + 10000);
+  CHECK(stream.hold_pts == 1 && stream.hold_last_scr == 2);
+  teardown();
 }
 
 static void rollover(void)
@@ -171,6 +182,15 @@ static void delayed(void)
   for (unsigned i = 0; i < sizeof(arrivals) / sizeof(*arrivals); ++i) {
     uint32_t p = (uint32_t)((captures[i] - 35) * 48000);
     CHECK(frame(i ? PTS : BOTH, p, p, arrivals[i] * 1000) == captures[i] * 1000);
+  }
+  teardown();
+
+  setup(90000000, 50000);
+  CHECK(frame(BOTH, 0, 0, 0) == 0);
+  for (int i = 1; i <= 23; ++i) {
+    if (i == 19) continue;
+    int arrival = i <= 20 ? 100000 + i * 50 : i * 5000;
+    CHECK(frame(PTS, i * 450000, 0, arrival) == i * 5000);
   }
   teardown();
 }

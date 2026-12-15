@@ -482,6 +482,12 @@ uvc_error_t uvc_probe_stream_ctrl(
   return UVC_SUCCESS;
 }
 
+static void clear_frame_timing(uvc_stream_handle_t *strmh)
+{
+  strmh->has_pts = strmh->has_scr = 0;
+  strmh->pts = strmh->last_scr = 0;
+}
+
 /** @internal
  * @brief Swap the working buffer with the presented buffer and notify consumers
  */
@@ -506,9 +512,7 @@ void _uvc_swap_buffers(uvc_stream_handle_t *strmh)
 
   strmh->seq++;
   strmh->got_bytes = 0;
-  strmh->has_pts = strmh->has_scr = 0;
-  strmh->last_scr = 0;
-  strmh->pts = 0;
+  clear_frame_timing(strmh);
 }
 
 void get_precise_timestamp_freq(int64_t *perf_freq)
@@ -561,7 +565,7 @@ void get_precise_timestamp(int64_t *ts)
 #endif
 }
 
-static void update_clock_rate(uvc_stream_handle_t *s)
+static void update_clock_rate(uvc_stream_handle_t *s, int64_t period_us)
 {
   struct uvc_frame_clock *c = &s->clock;
   int64_t delay = s->transfer_time_us - s->frame_ts_us;
@@ -569,7 +573,7 @@ static void update_clock_rate(uvc_stream_handle_t *s)
   if (llabs(error) > MILLION)
     return;
 
-  c->smoothed_delay_us += error / 64;
+  c->smoothed_delay_us += (error > period_us ? period_us : error) / 64;
   if (!c->samples)
     c->window_start_us = s->transfer_time_us;
   c->delay_sum += delay;
@@ -674,7 +678,7 @@ void _uvc_populate_frame_ts_us(uvc_stream_handle_t *s, int packet_id)
   c->last_pts = s->pts;
   c->last_host_us = s->transfer_time_us;
   c->last_frame_us = s->frame_ts_us;
-  update_clock_rate(s);
+  update_clock_rate(s, period);
 }
 
 /** @internal
@@ -751,24 +755,22 @@ void _uvc_process_payload(uvc_stream_handle_t *strmh, uint8_t *payload, size_t p
       return;
     }
 
-    if (strmh->fid != (header_info & 1) && strmh->got_bytes != 0)
+    if (strmh->fid != (header_info & 1))
     {
-      _uvc_populate_frame_ts_us(strmh, packet_id);
-      /* The frame ID bit was flipped, but we have image data sitting
-         around from prior transfers. This means the camera didn't send
-         an EOF for the last transfer of the previous frame. */
-      _uvc_swap_buffers(strmh);
-    }
-
-    if (strmh->fid > -1 && (strmh->fid != (header_info & 1)))
-    {
+      if (strmh->got_bytes)
+      {
+        _uvc_populate_frame_ts_us(strmh, packet_id);
+        _uvc_swap_buffers(strmh);
+      }
+      else
+        clear_frame_timing(strmh);
       strmh->frame_xfer_len_mf = 0;
+      strmh->fid = header_info & 1;
     }
     if (strmh->frame_xfer_len_mf > -1)
     {
       strmh->frame_xfer_len_mf++;
     }
-    strmh->fid = header_info & 1;
 
     if (header_info & (1 << 2))
     {
@@ -1145,9 +1147,8 @@ uvc_error_t uvc_stream_start(
   strmh->seq = 1;
   strmh->fid = -1;
   strmh->got_bytes = 0;
-  strmh->has_pts = strmh->has_scr = 0;
-  strmh->pts = strmh->hold_pts = 0;
-  strmh->last_scr = 0;
+  clear_frame_timing(strmh);
+  strmh->hold_pts = 0;
   strmh->frame_ts_us = strmh->hold_frame_ts_us = 0;
   strmh->frame_xfer_len_mf = strmh->packets_per_iso_xfer = 0;
   strmh->corrected_clock_freq = ctrl->dwClockFrequency;
