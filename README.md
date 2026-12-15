@@ -31,8 +31,9 @@ across wraps. Missing or implausible PTS values are interpolated.
 
 When the camera supplies source clock references (SCR), libuvc estimates drift
 from packet timing and the difference between PTS and the device clock in SCR.
-It takes the first median after 0.5 seconds, then uses 2-second windows during
-startup and 10-second windows once the history is full. Corrections affect
+USB time is counted from the packet where the current clock value first
+appeared. After the first median at 0.5 seconds, libuvc uses 2-second windows
+during startup and 10-second windows once the history is full. Corrections affect
 future frame intervals only and are limited to 250 ppm. Without SCR, the
 stream starts at the negotiated clock rate and retains the last estimated
 rate if SCR stops. USB and camera latency can leave a fixed offset.

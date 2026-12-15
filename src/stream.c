@@ -483,6 +483,7 @@ static void clear_frame_timing(uvc_stream_handle_t *strmh)
 {
   strmh->has_pts = strmh->has_scr = 0;
   strmh->pts = strmh->last_scr = 0;
+  strmh->frame_xfer_len_mf = 0;
 }
 
 /** @internal
@@ -823,13 +824,9 @@ void _uvc_process_payload(uvc_stream_handle_t *strmh, uint8_t *payload, size_t p
       }
       else
         clear_frame_timing(strmh);
-      strmh->frame_xfer_len_mf = 0;
       strmh->fid = header_info & 1;
     }
-    if (strmh->frame_xfer_len_mf > -1)
-    {
-      strmh->frame_xfer_len_mf++;
-    }
+    strmh->frame_xfer_len_mf++;
 
     if (header_info & (1 << 2))
     {
@@ -843,8 +840,13 @@ void _uvc_process_payload(uvc_stream_handle_t *strmh, uint8_t *payload, size_t p
 
     if ((header_info & (1 << 3)) && variable_offset + 6 <= header_len)
     {
+      /* Some cameras repeat one STC throughout the frame, others refresh it
+       * per payload. Only count USB time since this STC first appeared. */
+      uint32_t stc = DW_TO_INT(payload + variable_offset);
+      if (!strmh->has_scr || strmh->last_scr != stc)
+        strmh->frame_xfer_len_mf = 1;
       strmh->has_scr = 1;
-      strmh->last_scr = DW_TO_INT(payload + variable_offset);
+      strmh->last_scr = stc;
     }
   }
 
@@ -1209,7 +1211,7 @@ uvc_error_t uvc_stream_start(
   clear_frame_timing(strmh);
   strmh->hold_pts = 0;
   strmh->frame_ts_us = strmh->hold_frame_ts_us = 0;
-  strmh->frame_xfer_len_mf = strmh->packets_per_iso_xfer = 0;
+  strmh->packets_per_iso_xfer = 0;
   memset(&strmh->clock, 0, sizeof(strmh->clock));
 
   frame_desc = uvc_find_frame_desc_stream(strmh, ctrl->bFormatIndex, ctrl->bFrameIndex);

@@ -101,7 +101,7 @@ static void headers(void)
   CHECK(stream.hold_frame_ts_us == 0);
   packet(PTS, 48000000, 0, start);
   packet(SCR, 0, 48000000, start);
-  packet(1, 0, 0, start + 1125);
+  packet(1, 0, 0, start + 1000);
   CHECK(stream.hold_seq == 2 && stream.hold_frame_ts_us == start);
   packet(1 | EOF_BIT, 0, 0, start + 11000);
   CHECK(stream.hold_frame_ts_us == start + 10000);
@@ -123,6 +123,29 @@ static void headers(void)
   _uvc_process_payload(&stream, header_only, sizeof(header_only), 0);
   packet(EOF_BIT, 0, 0, start + 10000);
   CHECK(stream.hold_pts == 1 && stream.hold_last_scr == 2);
+  teardown();
+}
+
+static void packet_timing(void)
+{
+  /* A long sequence of startup headers precedes the first image. An STC
+   * sampled near EOF already accounts for the time since frame start. */
+  setup(48000000, 333333);
+  uint8_t header[8] = {8, 1 | SCR};
+  for (int i = 0; i < 2100; ++i) {
+    INT_TO_DW(i * 6000, header + 2);
+    _uvc_process_payload(&stream, header, sizeof(header), 0);
+  }
+  packet(1 | BOTH, 0, 0, start);
+  packet(1 | BOTH | EOF_BIT, 0, 1536000, start + 32000 + transport_us);
+  CHECK(stream.hold_frame_ts_us == start);
+  teardown();
+
+  /* Repeated copies of a single STC still refer to the first packet. */
+  setup(48000000, 100000);
+  packet(1 | BOTH, 0, 0, start);
+  packet(1 | BOTH | EOF_BIT, 0, 0, start + 125 + transport_us);
+  CHECK(stream.hold_frame_ts_us == start);
   teardown();
 }
 
@@ -313,6 +336,7 @@ int main(int argc, char **argv)
   CHECK(argc == 2);
   if (!strcmp(argv[1], "startup")) startup();
   else if (!strcmp(argv[1], "headers")) headers();
+  else if (!strcmp(argv[1], "packets")) packet_timing();
   else if (!strcmp(argv[1], "rollover")) rollover();
   else if (!strcmp(argv[1], "missing")) missing();
   else if (!strcmp(argv[1], "corrupt")) corrupt();
