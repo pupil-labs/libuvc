@@ -15,8 +15,8 @@
 #include "utlist.h"
 
 #define DEBUG_PTS_LEN (60 * 200)
-/** Converts an unaligned four-byte little-endian integer into an int32 */
-#define DW_TO_INT(p) ((p)[0] | ((p)[1] << 8) | ((p)[2] << 16) | ((p)[3] << 24))
+/** Converts an unaligned four-byte little-endian integer into a uint32 */
+#define DW_TO_INT(p) ((p)[0] | ((p)[1] << 8) | ((p)[2] << 16) | ((uint32_t)(p)[3] << 24))
 /** Converts an unaligned two-byte little-endian integer into an int16 */
 #define SW_TO_SHORT(p) ((p)[0] | ((p)[1] << 8))
 /** Converts an int16 into an unaligned two-byte little-endian integer */
@@ -226,6 +226,17 @@ typedef struct uvc_device_info {
 
 #define LIBUVC_XFER_BUF_SIZE	( 16 * 1024 * 1024 )
 
+struct uvc_frame_clock {
+  int initialized;
+  uint32_t last_pts;
+  int64_t last_host_us, last_frame_us;
+  int64_t origin_us, ticks;
+  int64_t smoothed_delay_us;
+  int64_t window_start_us, elapsed_sum, delay_sum, samples;
+  int64_t baseline_host, baseline_delay;
+  unsigned windows;
+};
+
 struct uvc_stream_handle {
   struct uvc_device_handle *devh;
   struct uvc_stream_handle *prev, *next;
@@ -255,12 +266,11 @@ struct uvc_stream_handle {
   struct uvc_frame frame;
   enum uvc_frame_format frame_format;
   int flying_xfers;
-  /** Start time of device clock in host time, in us */
-  int64_t  dev_clk_start_host_us;
-  int64_t last_iso_ts_us;
+  struct uvc_frame_clock clock;
+  uint8_t has_pts, has_scr;
+  int64_t transfer_time_us;
   int64_t frame_ts_us;
   int64_t hold_frame_ts_us;
-  int64_t pts_time_base;
   /** Transfer duration of frame in microframes */
   int frame_xfer_len_mf;
   int packets_per_iso_xfer;
@@ -268,11 +278,6 @@ struct uvc_stream_handle {
   int pts_start;
   int pts_end;
   int64_t trts, hold_trts;
-  int64_t avg_diff;
-  int64_t initial_avg_diff;
-  int initial_avg_diff_set;
-  int64_t initial_host_ts;
-  int64_t diff_measures;
   uint64_t corrected_clock_freq;
 };
 
