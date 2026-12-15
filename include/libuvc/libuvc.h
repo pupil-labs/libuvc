@@ -447,7 +447,8 @@ typedef struct uvc_frame {
   size_t step;
   /** Frame number (may skip, but is strictly monotonically increasing) */
   uint32_t sequence;
-  /** Estimate of system time when the device started capturing the image */
+  /** Host monotonic estimate at the nominal device rate. May drift or be
+   * interpolated. Zero until a timestamp can be established. */
   struct timeval capture_time;
   /** Handle on the device that produced the image.
    * @warning You must not call any uvc_* functions during a callback. */
@@ -459,6 +460,11 @@ typedef struct uvc_frame {
    * Set this field to zero if you are supplying the buffer.
    */
   uint8_t library_owns_data;
+  /** Nonzero if a complete PTS field was received for this frame. */
+  uint8_t has_pts;
+  /** Raw UVC presentation timestamp in device ticks, valid when has_pts is
+   * set. Wraps at 2^32. Zero is a valid value. */
+  uint32_t pts;
 } uvc_frame_t;
 
 /** A callback function to handle incoming assembled UVC frames

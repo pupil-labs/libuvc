@@ -39,7 +39,6 @@
 #include "libuvc/libuvc.h"
 #include "libuvc/libuvc_internal.h"
 #include "errno.h"
-#include "math.h"
 #ifdef __APPLE__
 #include "time_mac.h"
 #endif
@@ -49,8 +48,6 @@
 #ifdef _WIN32
 #include "time_windows.h"
 #endif
-
-#define ABS(x) (((x) > 0) ? (x) : -(x))
 
 uvc_frame_desc_t *uvc_find_frame_desc_stream(uvc_stream_handle_t *strmh,
                                              uint16_t format_id, uint16_t frame_id);
@@ -504,6 +501,7 @@ void _uvc_swap_buffers(uvc_stream_handle_t *strmh)
   strmh->outbuf = tmp_buf;
   strmh->hold_last_scr = strmh->last_scr;
   strmh->hold_pts = strmh->pts;
+  strmh->hold_has_pts = strmh->has_pts;
   strmh->hold_seq = strmh->seq;
   strmh->hold_frame_ts_us = strmh->frame_ts_us;
 
@@ -529,7 +527,7 @@ void get_precise_timestamp_freq(int64_t *perf_freq)
 extern inline int64_t get_dev_time_us(uvc_stream_handle_t *strmh, int64_t dev_ticks)
 {
   /* Multiplying all ticks by 1,000,000 overflows after 28.5 h at 90 MHz. */
-  int64_t hz = strmh->corrected_clock_freq;
+  int64_t hz = strmh->cur_ctrl.dwClockFrequency;
   int64_t remainder = (dev_ticks % hz) * MILLION;
   int64_t rounding = dev_ticks < 0 ? -hz / 2 : hz / 2;
   return (dev_ticks / hz) * MILLION + (remainder + rounding) / hz;
@@ -565,49 +563,10 @@ void get_precise_timestamp(int64_t *ts)
 #endif
 }
 
-static void update_clock_rate(uvc_stream_handle_t *s, int64_t period_us)
-{
-  struct uvc_frame_clock *c = &s->clock;
-  int64_t delay = s->transfer_time_us - s->frame_ts_us;
-  int64_t error = delay - c->smoothed_delay_us;
-  if (llabs(error) > MILLION)
-    return;
-
-  c->smoothed_delay_us += (error > period_us ? period_us : error) / 64;
-  if (!c->samples)
-    c->window_start_us = s->transfer_time_us;
-  c->delay_sum += delay;
-  c->elapsed_sum += s->transfer_time_us - c->window_start_us;
-  c->samples++;
-  if (s->transfer_time_us - c->window_start_us < 30 * MILLION)
-    return;
-
-  int64_t mean_delay = c->delay_sum / c->samples;
-  int64_t mean_host = c->window_start_us + c->elapsed_sum / c->samples;
-  c->samples = c->elapsed_sum = c->delay_sum = 0;
-  if (!c->windows)
-  {
-    c->baseline_delay = mean_delay;
-    c->baseline_host = mean_host;
-  }
-  if (++c->windows < 12)
-    return;
-
-  c->windows = 0;
-  double slope = (double)(mean_delay - c->baseline_delay) / (mean_host - c->baseline_host);
-  if (fabs(slope) <= 0.0000005 || slope >= 1.0)
-    return;
-
-  /* Rebase at this timestamp so the new rate only affects future intervals. */
-  s->corrected_clock_freq = (uint64_t)(s->corrected_clock_freq * (1.0 - slope) + 0.5);
-  c->origin_us = s->frame_ts_us;
-  c->ticks = 0;
-}
-
 static int64_t elapsed_ticks(const uvc_stream_handle_t *s, int64_t elapsed_us)
 {
   const int64_t wrap = INT64_C(1) << 32;
-  int64_t hz = s->corrected_clock_freq;
+  int64_t hz = s->cur_ctrl.dwClockFrequency;
   int64_t expected = elapsed_us / MILLION * hz + elapsed_us % MILLION * hz / MILLION;
   int64_t ticks = (uint32_t)(s->pts - s->clock.last_pts);
   /* Host time resolves only whole 32-bit periods missing from the device delta. */
@@ -620,7 +579,7 @@ void _uvc_populate_frame_ts_us(uvc_stream_handle_t *s, int packet_id)
 {
   struct uvc_frame_clock *c = &s->clock;
   int64_t period = (s->cur_ctrl.dwFrameInterval + 5LL) / 10;
-  if (!s->corrected_clock_freq || !period || (!c->initialized && !s->has_pts))
+  if (!s->cur_ctrl.dwClockFrequency || !period || (!c->initialized && !s->has_pts))
   {
     s->frame_ts_us = 0;
     return;
@@ -640,7 +599,7 @@ void _uvc_populate_frame_ts_us(uvc_stream_handle_t *s, int packet_id)
   }
   else
   {
-    /* Interpolation leaves the last measured PTS and calibration untouched. */
+    /* Interpolation leaves the last measured PTS untouched. */
     s->frame_ts_us = s->hold_frame_ts_us + period;
     if (!s->has_pts)
       return;
@@ -657,8 +616,6 @@ void _uvc_populate_frame_ts_us(uvc_stream_handle_t *s, int packet_id)
       if (drift > interpolated / 1000)
         return;
       c->origin_us += drift;
-      c->windows = 0;
-      c->samples = c->elapsed_sum = c->delay_sum = 0;
       candidate = s->frame_ts_us;
     }
     else if (step > period + period / 2)
@@ -678,7 +635,11 @@ void _uvc_populate_frame_ts_us(uvc_stream_handle_t *s, int packet_id)
   c->last_pts = s->pts;
   c->last_host_us = s->transfer_time_us;
   c->last_frame_us = s->frame_ts_us;
-  update_clock_rate(s, period);
+
+  /* Estimate USB backlog only for the gap check above. Cap the effect of stalls. */
+  int64_t error = c->last_host_us - c->last_frame_us - c->smoothed_delay_us;
+  if (llabs(error) <= MILLION)
+    c->smoothed_delay_us += (error > period ? period : error) / 64;
 }
 
 /** @internal
@@ -1149,9 +1110,9 @@ uvc_error_t uvc_stream_start(
   strmh->got_bytes = 0;
   clear_frame_timing(strmh);
   strmh->hold_pts = 0;
+  strmh->hold_has_pts = 0;
   strmh->frame_ts_us = strmh->hold_frame_ts_us = 0;
   strmh->frame_xfer_len_mf = strmh->packets_per_iso_xfer = 0;
-  strmh->corrected_clock_freq = ctrl->dwClockFrequency;
   memset(&strmh->clock, 0, sizeof(strmh->clock));
 
   frame_desc = uvc_find_frame_desc_stream(strmh, ctrl->bFormatIndex, ctrl->bFrameIndex);
@@ -1468,6 +1429,8 @@ void _uvc_populate_frame(uvc_stream_handle_t *strmh)
   }
 
   frame->sequence = strmh->hold_seq;
+  frame->has_pts = strmh->hold_has_pts;
+  frame->pts = strmh->hold_pts;
   frame->capture_time.tv_sec = strmh->hold_frame_ts_us / MILLION;
   frame->capture_time.tv_usec = strmh->hold_frame_ts_us - frame->capture_time.tv_sec * MILLION;
   if (frame->data_bytes < strmh->hold_bytes)

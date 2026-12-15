@@ -14,7 +14,6 @@
 #include <libusb.h>
 #include "utlist.h"
 
-#define DEBUG_PTS_LEN (60 * 200)
 /** Converts an unaligned four-byte little-endian integer into a uint32 */
 #define DW_TO_INT(p) ((p)[0] | ((p)[1] << 8) | ((p)[2] << 16) | ((uint32_t)(p)[3] << 24))
 /** Converts an unaligned two-byte little-endian integer into an int16 */
@@ -226,15 +225,21 @@ typedef struct uvc_device_info {
 
 #define LIBUVC_XFER_BUF_SIZE	( 16 * 1024 * 1024 )
 
+static inline void uvc_copy_frame_metadata(const uvc_frame_t *in, uvc_frame_t *out)
+{
+  out->sequence = in->sequence;
+  out->capture_time = in->capture_time;
+  out->source = in->source;
+  out->has_pts = in->has_pts;
+  out->pts = in->pts;
+}
+
 struct uvc_frame_clock {
   int initialized;
   uint32_t last_pts;
   int64_t last_host_us, last_frame_us;
   int64_t origin_us, ticks;
   int64_t smoothed_delay_us;
-  int64_t window_start_us, elapsed_sum, delay_sum, samples;
-  int64_t baseline_host, baseline_delay;
-  unsigned windows;
 };
 
 struct uvc_stream_handle {
@@ -252,6 +257,7 @@ struct uvc_stream_handle {
   int8_t fid;
   uint32_t seq, hold_seq;
   uint32_t pts, hold_pts;
+  uint8_t hold_has_pts;
   uint32_t last_scr, hold_last_scr;
   size_t got_bytes, hold_bytes;
   uint8_t *outbuf, *holdbuf;
@@ -274,11 +280,6 @@ struct uvc_stream_handle {
   /** Transfer duration of frame in microframes */
   int frame_xfer_len_mf;
   int packets_per_iso_xfer;
-  int64_t pts_diff[DEBUG_PTS_LEN];
-  int pts_start;
-  int pts_end;
-  int64_t trts, hold_trts;
-  uint64_t corrected_clock_freq;
 };
 
 /** Handle on an open UVC device

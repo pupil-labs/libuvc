@@ -23,6 +23,21 @@ in the build directory, or use a CMake GUI to make the desired changes.
 
 The documentation for `libuvc` can currently be found at https://int80k.com/libuvc/doc/.
 
+### Frame timestamps
+
+`uvc_frame_t.capture_time` estimates host monotonic time. The first PTS anchors
+the stream using host transfer timing and the device clock in SCR when available.
+Frame spacing uses the negotiated `dwClockFrequency`. Clock drift accumulates
+over time. Missing or implausible PTS values can produce interpolated times.
+Before the clock starts, `capture_time` is zero.
+
+For external synchronization, check `frame->has_pts` before using `frame->pts`.
+This is the raw 32-bit device counter, including zero and wraparound. Presence
+does not guarantee plausibility. The raw value is never interpolated.
+
+Rebuild native clients against libuvc 0.2.0. The new fields can change the
+size of `uvc_frame_t` on 32-bit targets. Zero-initialize caller-supplied frames.
+
 Run the timestamp tests from the project root without connecting a camera.
 
     cmake -S . -B build

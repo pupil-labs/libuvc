@@ -13,7 +13,7 @@ endif()
 
 add_executable(test_timestamps test-timestamps.c)
 target_link_libraries(test_timestamps PRIVATE uvc)
-foreach(case startup headers rollover missing corrupt delayed calibration long)
+foreach(case startup headers rollover missing corrupt delayed nominal raw_pts long)
   add_test(NAME timestamps_${case} COMMAND test_timestamps ${case})
   set_tests_properties(timestamps_${case} PROPERTIES LABELS "offline")
 endforeach()

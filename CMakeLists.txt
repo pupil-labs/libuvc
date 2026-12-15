@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.23)
 cmake_policy(SET CMP0042 NEW)
 project(libuvc
-  VERSION 0.1.0
+  VERSION 0.2.0
   LANGUAGES C
   DESCRIPTION "A cross-platform library for USB video devices"
   HOMEPAGE_URL "https://github.com/pupil-labs/libuvc"

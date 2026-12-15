@@ -24,7 +24,6 @@ static void setup(uint32_t hz, uint32_t interval_100ns)
   stream.fid = -1;
   stream.cur_ctrl.dwClockFrequency = hz;
   stream.cur_ctrl.dwFrameInterval = interval_100ns;
-  stream.corrected_clock_freq = hz;
   stream.outbuf = buffers[0];
   stream.holdbuf = buffers[1];
   stream.packets_per_iso_xfer = transport_us / 125 - 1;
@@ -59,6 +58,8 @@ static int64_t frame(int flags, uint32_t pts, uint32_t scr, int64_t elapsed_us)
   uint32_t seq = stream.seq;
   packet(flags | EOF_BIT | (seq & 1), pts, scr, start + transport_us + elapsed_us);
   CHECK(stream.hold_seq == seq);
+  CHECK(stream.hold_has_pts == !!(flags & PTS));
+  if (flags & PTS) CHECK(stream.hold_pts == pts);
   return stream.hold_frame_ts_us - start;
 }
 
@@ -99,7 +100,7 @@ static void headers(void)
   uint8_t truncated[13] = {2, 1 | BOTH | EOF_BIT, 1, 2, 3, 4};
   stream.transfer_time_us = start;
   _uvc_process_payload(&stream, truncated, sizeof(truncated), 0);
-  CHECK(stream.hold_frame_ts_us == 0);
+  CHECK(stream.hold_frame_ts_us == 0 && !stream.hold_has_pts);
   packet(PTS, 48000000, 0, start);
   packet(SCR, 0, 48000000, start);
   packet(1, 0, 0, start + 1125);
@@ -120,10 +121,54 @@ static void headers(void)
   _uvc_process_payload(&stream, header_only, sizeof(header_only), 0);
   packet(1 | EOF_BIT, 0, 0, start);
   CHECK(stream.hold_frame_ts_us == 0);
-  CHECK(stream.hold_pts == 0 && stream.hold_last_scr == 0);
+  CHECK(!stream.hold_has_pts && stream.hold_last_scr == 0);
   _uvc_process_payload(&stream, header_only, sizeof(header_only), 0);
   packet(EOF_BIT, 0, 0, start + 10000);
-  CHECK(stream.hold_pts == 1 && stream.hold_last_scr == 2);
+  CHECK(stream.hold_has_pts && stream.hold_pts == 1 && stream.hold_last_scr == 2);
+  teardown();
+}
+
+static void raw_pts(void)
+{
+  uvc_frame_desc_t desc = {0};
+  uvc_format_desc_t format = {0};
+  uvc_streaming_interface_t iface = {0};
+  uvc_device_info_t info = {0};
+  desc.wWidth = desc.wHeight = 1;
+  format.frame_descs = &desc;
+  iface.format_descs = &format;
+  info.stream_ifs = &iface;
+  device.info = &info;
+
+  setup(48000000, 100000);
+  stream.running = 1;
+  stream.frame_format = UVC_FRAME_FORMAT_YUYV;
+  uvc_frame_t *copy = uvc_allocate_frame(0);
+  uvc_frame_t *gray = uvc_allocate_frame(0);
+  CHECK(copy && gray);
+  /* PTS on the first packet only. Include a repeated value, then no PTS. */
+  const uint32_t values[] = {0u - 480000, 0, 0, 960000, 0};
+  for (unsigned i = 0; i < sizeof(values) / sizeof(*values); ++i) {
+    int fid = stream.seq & 1;
+    int present = i != 4;
+    int64_t arrival = start + transport_us + 125 + i * 10000;
+    packet(fid | (present ? PTS : 0), values[i], 0, arrival);
+    packet(fid | EOF_BIT, 0, 0, arrival);
+    uvc_frame_t *f = NULL;
+    CHECK(uvc_stream_get_frame(&stream, &f, -1) == UVC_SUCCESS);
+    CHECK(f && f->sequence == i + 1);
+    CHECK(f->has_pts == present && f->pts == values[i]);
+    CHECK(f->capture_time.tv_sec * INT64_C(1000000) + f->capture_time.tv_usec
+          == start + i * 10000);
+    CHECK(uvc_duplicate_frame(f, copy) == UVC_SUCCESS);
+    CHECK(uvc_yuyv2y(copy, gray) == UVC_SUCCESS);
+    CHECK(copy->has_pts == present && copy->pts == values[i]);
+    CHECK(gray->has_pts == present && gray->pts == values[i]);
+  }
+  uvc_free_frame(copy);
+  uvc_free_frame(gray);
+  free(stream.frame.data);
+  device.info = NULL;
   teardown();
 }
 
@@ -195,7 +240,7 @@ static void delayed(void)
   teardown();
 }
 
-static void check_calibration(int ppm, uint32_t missing_frames, int recovery_step_us)
+static void check_recovery(int ppm, uint32_t missing_frames, int recovery_step_us)
 {
   const uint32_t actual_hz = 48000000 + 48 * ppm;
   const uint32_t resume = 34000 + missing_frames;
@@ -207,19 +252,22 @@ static void check_calibration(int ppm, uint32_t missing_frames, int recovery_ste
     int64_t current = frame(missing ? SCR : BOTH, p, p, (int64_t)i * 10000);
     int64_t expected = i == resume ? recovery_step_us : 10000;
     if (i) CHECK(llabs(current - previous - expected) <= 1);
-    if (missing) CHECK(stream.corrected_clock_freq == 48000000);
     previous = current;
   }
-  CHECK(llabs((int64_t)stream.corrected_clock_freq - actual_hz) <= 1);
   teardown();
 }
 
-static void calibration(void)
+static void nominal_rate(void)
 {
-  check_calibration(50, 0, 10000);
-  check_calibration(-50, 0, 10000);
-  check_calibration(-25, 4000, 9000);
-  check_calibration(-100, 12000, 10000);
+  /* A +100 ppm device advances 1 us extra per frame, even after six minutes. */
+  setup(48000000, 100000);
+  for (uint32_t i = 0; i < 90000; ++i) {
+    uint32_t p = i * 480048u;
+    CHECK(frame(BOTH, p, p, (int64_t)i * 10000) == (int64_t)i * 10001);
+  }
+  teardown();
+  check_recovery(-25, 4000, 9000);
+  check_recovery(-100, 12000, 10000);
 }
 
 static void simulate(unsigned hz, unsigned fps, int ppm, unsigned hours)
@@ -229,7 +277,6 @@ static void simulate(unsigned hz, unsigned fps, int ppm, unsigned hours)
   uint32_t seed = 0x5eed1234;
   int64_t previous = 0, last_capture = 0, arrival = -1;
   int64_t max_step_error = 0, max_phase_error = 0, last_good = 0;
-  int64_t first_correction = -1, phase_at_correction = 0;
   setup(hz, (10000000 + fps / 2) / fps);
   for (unsigned i = 0; i < length; ++i) {
     unsigned phase = i % 997;
@@ -246,14 +293,12 @@ static void simulate(unsigned hz, unsigned fps, int ppm, unsigned hours)
       scheduled += 25000;
     arrival = scheduled > arrival ? scheduled : arrival + 100;
     int64_t current = frame(missing ? SCR : BOTH, wire, p, arrival);
-    if (first_correction < 0 && stream.corrected_clock_freq != hz) {
-      first_correction = capture;
-      phase_at_correction = current - capture;
-    }
+    int64_t nominal = ((int64_t)i * (1000000 + ppm) + fps / 2) / fps;
+    int64_t phase_error = llabs(current - nominal);
+    if (phase_error > max_phase_error) max_phase_error = phase_error;
     int64_t step = current - previous;
     int64_t error = llabs(step - (capture - last_capture));
     if (error > max_step_error) max_step_error = error;
-    if (llabs(current - capture) > max_phase_error) max_phase_error = llabs(current - capture);
     if (i) CHECK(step > 0);
     int64_t drift_100ppm = (capture - last_good + 9999) / 10000;
     CHECK(error <= 4 + drift_100ppm);
@@ -262,11 +307,9 @@ static void simulate(unsigned hz, unsigned fps, int ppm, unsigned hours)
     last_capture = capture;
   }
   printf("%u Hz, %u fps, %+d ppm: max step error %" PRId64
-         " us, max phase error %" PRId64 " us, final rate %" PRIu64 " Hz\n",
-         hz, fps, ppm, max_step_error, max_phase_error, stream.corrected_clock_freq);
-  CHECK(first_correction >= 360000000 && first_correction < 361000000);
-  CHECK(llabs((int64_t)stream.corrected_clock_freq - actual_hz) <= hz / 500000);
-  CHECK(max_phase_error <= llabs(phase_at_correction) + last_capture / 500000);
+         " us, max error from nominal conversion %" PRId64 " us\n",
+         hz, fps, ppm, max_step_error, max_phase_error);
+  CHECK(max_phase_error <= 10);
   teardown();
 }
 
@@ -282,7 +325,6 @@ static void long_run(void)
     int64_t capture = (int64_t)i * 20000;
     CHECK(frame(BOTH, p, p, capture) == capture);
   }
-  CHECK(stream.corrected_clock_freq == 90000000);
   teardown();
 }
 
@@ -295,7 +337,8 @@ int main(int argc, char **argv)
   else if (!strcmp(argv[1], "missing")) missing();
   else if (!strcmp(argv[1], "corrupt")) corrupt();
   else if (!strcmp(argv[1], "delayed")) delayed();
-  else if (!strcmp(argv[1], "calibration")) calibration();
+  else if (!strcmp(argv[1], "nominal")) nominal_rate();
+  else if (!strcmp(argv[1], "raw_pts")) raw_pts();
   else if (!strcmp(argv[1], "long")) long_run();
   else return 2;
   return 0;
