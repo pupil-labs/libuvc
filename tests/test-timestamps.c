@@ -2,6 +2,7 @@
 #include "libuvc/libuvc.h"
 #include "libuvc/libuvc_internal.h"
 
+void LIBUSB_CALL _uvc_stream_callback(struct libusb_transfer *);
 void _uvc_process_payload(uvc_stream_handle_t *, uint8_t *, size_t, int);
 
 #define CHECK(expr) do { if (!(expr)) { \
@@ -115,14 +116,13 @@ static void headers(void)
   teardown();
 
   setup(48000000, 100000);
-  uint8_t header_only[12] = {12, BOTH, 1, 0, 0, 0, 2};
+  uint8_t header_only[12] = {12, BOTH, 48};
   _uvc_process_payload(&stream, header_only, sizeof(header_only), 0);
   packet(1 | EOF_BIT, 0, 0, start);
   CHECK(stream.hold_frame_ts_us == 0);
-  CHECK(stream.hold_pts == 0 && stream.hold_last_scr == 0);
   _uvc_process_payload(&stream, header_only, sizeof(header_only), 0);
   packet(EOF_BIT, 0, 0, start + 10000);
-  CHECK(stream.hold_pts == 1 && stream.hold_last_scr == 2);
+  CHECK(stream.hold_frame_ts_us == start + 10000 - transport_us + 1);
   teardown();
 }
 
@@ -143,10 +143,82 @@ static void packet_timing(void)
 
   /* Repeated copies of a single STC still refer to the first packet. */
   setup(48000000, 100000);
-  packet(1 | BOTH, 0, 0, start);
-  packet(1 | BOTH | EOF_BIT, 0, 0, start + 125 + transport_us);
+  packet(1 | BOTH, 0, 0, start + transport_us);
+  uint8_t repeat[13] = {12, 1 | BOTH | EOF_BIT};
+  _uvc_process_payload(&stream, repeat, sizeof(repeat), 1);
   CHECK(stream.hold_frame_ts_us == start);
   teardown();
+}
+
+static void iso_slots(void)
+{
+  setup(90000000, 200000);
+  stream.packets_per_iso_xfer = 8;
+  uint8_t data[8][13] = {0};
+  struct libusb_transfer *transfer = libusb_alloc_transfer(8);
+  CHECK(transfer);
+  libusb_fill_iso_transfer(transfer, NULL, 0, data[0], sizeof(data), 8,
+                           _uvc_stream_callback, &stream, 0);
+  libusb_set_iso_packet_lengths(transfer, sizeof(data[0]));
+  data[2][0] = 12;
+  data[2][1] = 1 | BOTH;
+  transfer->iso_packet_desc[2].actual_length = sizeof(data[2]);
+  transfer->iso_packet_desc[3].status = LIBUSB_TRANSFER_ERROR;
+  _uvc_stream_callback(transfer);
+
+  transfer->iso_packet_desc[2].actual_length = 0;
+  data[4][0] = 12;
+  data[4][1] = 1 | BOTH | EOF_BIT;
+  transfer->iso_packet_desc[4].actual_length = sizeof(data[4]);
+  _uvc_stream_callback(transfer);
+  CHECK(stream.hold_bytes == 2);
+  CHECK(stream.transfer_time_us - stream.hold_frame_ts_us == (7 + 8) * 125);
+  libusb_free_transfer(transfer);
+  teardown();
+}
+
+static void header_eof(void)
+{
+  setup(90000000, 200000);
+  packet(1 | BOTH, 0, 0, start + transport_us);
+  uint8_t eof[2] = {2, 1 | EOF_BIT};
+  _uvc_process_payload(&stream, eof, sizeof(eof), 1);
+  CHECK(stream.hold_seq == 1 && stream.hold_bytes == 1);
+  CHECK(stream.hold_frame_ts_us == start);
+  _uvc_process_payload(&stream, eof, sizeof(eof), 2);
+  CHECK(stream.hold_seq == 1);
+  CHECK(frame(BOTH, 1800000, 1800000, 20000) == 20000);
+  teardown();
+}
+
+static void bad_scr(void)
+{
+  for (int sign = -1; sign <= 1; sign += 2) {
+    setup(90000000, 200000);
+    for (uint32_t i = 0; i <= 3000; ++i) {
+      uint32_t pts = i * 1800000u;
+      uint32_t stc = i == 0 ? pts + sign * 180000000 : pts;
+      CHECK(frame(BOTH, pts, stc, i * 20000) == i * 20000);
+    }
+    CHECK(stream.clock.points > 0);
+    teardown();
+  }
+}
+
+static void discontinuity(void)
+{
+  const int shifts[] = {100000, -100000, 1000000, -1000000, 1100000, -1100000, -5000000};
+  for (unsigned j = 0; j < sizeof(shifts) / sizeof(*shifts); ++j) {
+    setup(90000000, 100000);
+    int flags = shifts[j] == -5000000 ? PTS : BOTH;
+    for (int i = 0; i < 1200; ++i) {
+      if (i == 505 || i == 1000) continue;
+      int capture = i * 10000;
+      uint32_t pts = 90u * (capture + (i >= 500 ? shifts[j] : 0));
+      CHECK(frame(flags, pts, pts, capture) == capture);
+    }
+    teardown();
+  }
 }
 
 static void rollover(void)
@@ -184,6 +256,7 @@ static void corrupt(void)
 {
   setup(48000000, 100000);
   for (int i = 0; i < 20; ++i) {
+    if (i == 17) continue;
     uint32_t p = 48000000 + 480000 * i;
     uint32_t wire = p;
     if (i == 3) wire -= 480000;
@@ -191,6 +264,7 @@ static void corrupt(void)
     if (i == 7) wire += 100000000;
     if (i == 9) wire += 480000;
     if (i == 11) wire = 0;
+    if (i >= 13 && i < 17) wire += 48000000;
     CHECK(frame(BOTH, wire, p, i * 10000) == i * 10000);
   }
   teardown();
@@ -337,6 +411,10 @@ int main(int argc, char **argv)
   if (!strcmp(argv[1], "startup")) startup();
   else if (!strcmp(argv[1], "headers")) headers();
   else if (!strcmp(argv[1], "packets")) packet_timing();
+  else if (!strcmp(argv[1], "slots")) iso_slots();
+  else if (!strcmp(argv[1], "eof")) header_eof();
+  else if (!strcmp(argv[1], "bad_scr")) bad_scr();
+  else if (!strcmp(argv[1], "discontinuity")) discontinuity();
   else if (!strcmp(argv[1], "rollover")) rollover();
   else if (!strcmp(argv[1], "missing")) missing();
   else if (!strcmp(argv[1], "corrupt")) corrupt();

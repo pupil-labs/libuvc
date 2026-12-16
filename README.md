@@ -27,18 +27,26 @@ The documentation for `libuvc` can currently be found at https://int80k.com/libu
 
 `uvc_frame_t.capture_time` estimates host monotonic time. It is zero until the
 first presentation timestamp (PTS). Frame spacing follows the device counter
-across wraps. Missing or implausible PTS values are interpolated.
+across wraps. Missing or implausible PTS values are interpolated using the
+negotiated frame interval. After five rejected timestamps advancing within
+12.5% of that interval, libuvc resumes tracking from the new counter value.
+Frame losses during interpolation can go undetected. The negotiated frame
+interval must reflect the actual cadence. A camera running more than twice
+as fast as negotiated can stay in interpolation indefinitely.
 
 When the camera supplies source clock references (SCR), libuvc estimates drift
 from packet timing and the difference between PTS and the device clock in SCR.
-USB time is counted from the packet where the current clock value first
-appeared. After the first median at 0.5 seconds, libuvc uses 2-second windows
+An SCR more than two frame intervals from PTS is ignored. USB time includes
+empty and failed slots since the first packet carrying the current clock value.
+After the first median at 0.5 seconds, libuvc uses 2-second windows
 during startup and 10-second windows once the history is full. Corrections affect
 future frame intervals only and are limited to 250 ppm. Without SCR, the
 stream starts at the negotiated clock rate and retains the last estimated
 rate if SCR stops. USB and camera latency can leave a fixed offset.
+No adjustment for exposure duration is applied.
 
-Run the timestamp tests from the project root without connecting a camera.
+Standalone builds enable tests by default. Use `-DBUILD_TESTING=ON` to
+enable them in a parent build. To run the offline tests without a camera, use
 
     cmake -S . -B build
     cmake --build build

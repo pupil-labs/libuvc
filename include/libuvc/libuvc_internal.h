@@ -235,7 +235,8 @@ struct uvc_clock_point {
 
 struct uvc_frame_clock {
   int initialized;
-  uint32_t last_pts;
+  uint32_t last_pts, rejected_pts;
+  unsigned rejected;
   int64_t last_host_us, last_frame_us;
   int64_t origin_us, ticks, pivot_us;
   int64_t smoothed_delay_us;
@@ -260,8 +261,7 @@ struct uvc_stream_handle {
    * lock on cb_mutex (probably signaled with cb_cond) */
   int8_t fid;
   uint32_t seq, hold_seq;
-  uint32_t pts, hold_pts;
-  uint32_t last_scr, hold_last_scr;
+  uint32_t pts, last_scr;
   size_t got_bytes, hold_bytes;
   uint8_t *outbuf, *holdbuf;
   pthread_mutex_t cb_mutex;
@@ -278,10 +278,8 @@ struct uvc_stream_handle {
   struct uvc_frame_clock clock;
   uint8_t has_pts, has_scr;
   int64_t transfer_time_us;
-  int64_t frame_ts_us;
   int64_t hold_frame_ts_us;
-  /** Microframes since the current STC, or frame start without SCR. */
-  int frame_xfer_len_mf;
+  int64_t clock_delay_mf;
   int packets_per_iso_xfer;
 };
 

@@ -479,52 +479,7 @@ uvc_error_t uvc_probe_stream_ctrl(
   return UVC_SUCCESS;
 }
 
-static void clear_frame_timing(uvc_stream_handle_t *strmh)
-{
-  strmh->has_pts = strmh->has_scr = 0;
-  strmh->pts = strmh->last_scr = 0;
-  strmh->frame_xfer_len_mf = 0;
-}
-
-/** @internal
- * @brief Swap the working buffer with the presented buffer and notify consumers
- */
-void _uvc_swap_buffers(uvc_stream_handle_t *strmh)
-{
-  uint8_t *tmp_buf;
-
-  pthread_mutex_lock(&strmh->cb_mutex);
-
-  /* swap the buffers */
-  tmp_buf = strmh->holdbuf;
-  strmh->hold_bytes = strmh->got_bytes;
-  strmh->holdbuf = strmh->outbuf;
-  strmh->outbuf = tmp_buf;
-  strmh->hold_last_scr = strmh->last_scr;
-  strmh->hold_pts = strmh->pts;
-  strmh->hold_seq = strmh->seq;
-  strmh->hold_frame_ts_us = strmh->frame_ts_us;
-
-  pthread_cond_broadcast(&strmh->cb_cond);
-  pthread_mutex_unlock(&strmh->cb_mutex);
-
-  strmh->seq++;
-  strmh->got_bytes = 0;
-  clear_frame_timing(strmh);
-}
-
-void get_precise_timestamp_freq(int64_t *perf_freq)
-{
-#ifdef WIN32
-  LARGE_INTEGER li;
-  QueryPerformanceFrequency(&li);
-  *perf_freq = li.QuadPart;
-#elif __linux__
-  *perf_freq = MILLION;
-#endif
-}
-
-extern inline int64_t get_dev_time_us(uvc_stream_handle_t *strmh, int64_t dev_ticks)
+static int64_t get_dev_time_us(const uvc_stream_handle_t *strmh, int64_t dev_ticks)
 {
   /* Multiplying all ticks by 1,000,000 overflows after 28.5 h at 90 MHz. */
   int64_t hz = strmh->cur_ctrl.dwClockFrequency;
@@ -533,33 +488,22 @@ extern inline int64_t get_dev_time_us(uvc_stream_handle_t *strmh, int64_t dev_ti
   return (dev_ticks / hz) * MILLION + (remainder + rounding) / hz;
 }
 
-extern inline int64_t get_host_time_us(int64_t ts)
+static int64_t host_time_us(void)
 {
-#ifdef __APPLE__
+#ifdef _WIN32
+  LARGE_INTEGER ticks, freq;
+  QueryPerformanceCounter(&ticks);
+  QueryPerformanceFrequency(&freq);
+  return (ticks.QuadPart / freq.QuadPart) * MILLION +
+      (ticks.QuadPart % freq.QuadPart) * MILLION / freq.QuadPart;
+#elif defined(__APPLE__)
   mach_timebase_info_data_t timebase;
   mach_timebase_info(&timebase);
-  return mach_ticks_to_us(ts, timebase);
-#elif defined(__linux__)
-  return ts;
+  return mach_ticks_to_us(mach_absolute_time(), timebase);
 #else
-  int64_t freq;
-  get_precise_timestamp_freq(&freq);
-  return (ts / freq) * MILLION + (ts % freq) * MILLION / freq;
-#endif
-}
-
-void get_precise_timestamp(int64_t *ts)
-{
-#ifdef WIN32
-  LARGE_INTEGER li;
-  QueryPerformanceCounter(&li);
-  *ts = li.QuadPart;
-#elif __linux__
-  struct timespec tspec;
-  clock_gettime(CLOCK_MONOTONIC, &tspec);
-  *ts = (int64_t)tspec.tv_sec * MILLION + tspec.tv_nsec / 1000;
-#elif __APPLE__
-  *ts = mach_absolute_time();
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (int64_t)ts.tv_sec * MILLION + ts.tv_nsec / 1000;
 #endif
 }
 
@@ -657,88 +601,152 @@ static int64_t elapsed_ticks(const uvc_stream_handle_t *s, int64_t elapsed_us)
   return ticks;
 }
 
-void _uvc_populate_frame_ts_us(uvc_stream_handle_t *s, int packet_id)
+static int64_t predict_frame_us(const struct uvc_frame_clock *c, int64_t device_us)
+{
+  int64_t dt = device_us - c->pivot_us;
+  int64_t window = clock_window_us(c->points);
+  double correction = c->rate * dt + c->slew * (dt < window ? dt : window);
+  return c->origin_us + device_us +
+      (int64_t)(correction + (correction < 0 ? -0.5 : 0.5));
+}
+
+static int accept_frame(uvc_stream_handle_t *s, int64_t period,
+                        int64_t elapsed, int64_t candidate)
+{
+  struct uvc_frame_clock *c = &s->clock;
+  int64_t step = candidate - s->hold_frame_ts_us;
+  if (step < (period + 1) / 2)
+  {
+    /* Long interpolation can outrun a slow device. Allow 1000 ppm of drift. */
+    int64_t interpolated = s->hold_frame_ts_us - c->last_frame_us;
+    int64_t drift = period - step;
+    if (drift > interpolated / 1000)
+      return 0;
+    c->origin_us += drift;
+    candidate += drift;
+  }
+  else if (step > period + period / 2)
+  {
+    /* A callback burst can drain earlier USB backlog faster than real time. */
+    int64_t backlog = c->last_host_us - c->last_frame_us - c->smoothed_delay_us;
+    int64_t allowance = period / 2 + elapsed / 1000;
+    if (backlog > 0)
+      allowance += backlog;
+    if (candidate - c->last_frame_us > elapsed + allowance)
+      return 0;
+  }
+  c->last_frame_us = candidate;
+  return 1;
+}
+
+/* A reset counter still advances at the frame cadence. Wait for five such
+ * readings so an isolated corrupt or repeated PTS cannot move the origin. */
+static int counter_restarted(uvc_stream_handle_t *s, int64_t period)
+{
+  struct uvc_frame_clock *c = &s->clock;
+  int64_t delta = get_dev_time_us(s, (uint32_t)(s->pts - c->rejected_pts));
+  c->rejected_pts = s->pts;
+  if (llabs(delta - period) > period / 8)
+    c->rejected = 0;
+  return ++c->rejected >= 5;
+}
+
+static int64_t frame_time_us(uvc_stream_handle_t *s)
 {
   struct uvc_frame_clock *c = &s->clock;
   int64_t period = (s->cur_ctrl.dwFrameInterval + 5LL) / 10;
-  if (!s->cur_ctrl.dwClockFrequency || !period || (!c->initialized && !s->has_pts))
-  {
-    s->frame_ts_us = 0;
-    return;
-  }
+  if (!s->cur_ctrl.dwClockFrequency || !period)
+    return 0;
 
-  /* Interpolation leaves the last measured PTS and calibration untouched. */
+  int64_t next = s->hold_frame_ts_us + period;
   if (!s->has_pts)
   {
-    s->frame_ts_us = s->hold_frame_ts_us + period;
-    return;
+    c->rejected = 0;
+    return c->initialized ? next : 0;
   }
 
-  /* Use the same packet position and signed PTS-STC delta at startup and
-   * during calibration. Both device counters can wrap inside a frame. */
-  int64_t transfer_us = s->packets_per_iso_xfer
-      ? (s->frame_xfer_len_mf + s->packets_per_iso_xfer - packet_id) * 125LL : 0;
+  /* Both counters can wrap inside a frame. Ignore a stale SCR rather than
+   * letting it set the origin for the entire stream. */
   int64_t offset = s->has_scr ? (uint32_t)(s->pts - s->last_scr) : 0;
   if (offset > INT32_MAX)
     offset -= INT64_C(1) << 32;
-  int64_t observed_us = s->transfer_time_us - transfer_us + get_dev_time_us(s, offset);
+  int64_t offset_us = get_dev_time_us(s, offset);
+  int valid_scr = s->has_scr && llabs(offset_us) <= 2 * period;
+  int64_t observed_us = s->transfer_time_us - s->clock_delay_mf * 125 +
+                        (valid_scr ? offset_us : 0);
+
   int64_t device_us = 0;
   if (!c->initialized)
   {
-    c->smoothed_delay_us = s->transfer_time_us - observed_us;
-    c->origin_us = observed_us;
-    s->frame_ts_us = c->origin_us;
     c->initialized = 1;
+    c->last_frame_us = c->origin_us = observed_us;
+    c->smoothed_delay_us = s->transfer_time_us - observed_us;
   }
   else
   {
-    s->frame_ts_us = s->hold_frame_ts_us + period;
-
     int64_t elapsed = s->transfer_time_us - c->last_host_us;
-    int64_t ticks = elapsed_ticks(s, elapsed);
-    device_us = get_dev_time_us(s, c->ticks + ticks);
-    int64_t dt = device_us - c->pivot_us;
-    int64_t window = clock_window_us(c->points);
-    int64_t slew_us = dt < window ? dt : window;
-    double correction = c->rate * dt + c->slew * slew_us;
-    int64_t candidate = c->origin_us + device_us +
-        (int64_t)(correction + (correction < 0 ? -0.5 : 0.5));
-    int64_t step = candidate - s->hold_frame_ts_us;
-    if (step <= 0 || step < period / 2)
+    int64_t ticks = c->ticks + elapsed_ticks(s, elapsed);
+    device_us = get_dev_time_us(s, ticks);
+    if (accept_frame(s, period, elapsed, predict_frame_us(c, device_us)))
+      c->ticks = ticks;
+    else
     {
-      /* Long interpolation can outrun a slow device. Allow 1000 ppm of drift. */
-      int64_t interpolated = s->hold_frame_ts_us - c->last_frame_us;
-      int64_t drift = s->frame_ts_us - candidate;
-      if (drift > interpolated / 1000)
-        return;
-      c->origin_us += drift;
-      candidate = s->frame_ts_us;
+      if (!counter_restarted(s, period))
+        return next;
+      /* Preserve the learned rate and continuity across the new PTS epoch. */
+      c->origin_us = c->last_frame_us = next;
+      c->samples = c->points = 0;
+      c->ticks = c->pivot_us = device_us = 0;
+      c->slew = 0;
     }
-    else if (step > period + period / 2)
-    {
-      /* A callback burst can drain earlier USB backlog faster than real time. */
-      int64_t backlog = c->last_host_us - c->last_frame_us - c->smoothed_delay_us;
-      int64_t allowance = period / 2 + elapsed / 1000;
-      if (backlog > 0)
-        allowance += backlog;
-      if (candidate - c->last_frame_us > elapsed + allowance)
-        return;
-    }
-    c->ticks += ticks;
-    s->frame_ts_us = candidate;
   }
 
+  c->rejected = 0;
   c->last_pts = s->pts;
   c->last_host_us = s->transfer_time_us;
-  c->last_frame_us = s->frame_ts_us;
-
-  /* Estimate USB backlog only for the gap check above. Cap the effect of stalls. */
   int64_t error = c->last_host_us - c->last_frame_us - c->smoothed_delay_us;
   if (llabs(error) <= MILLION)
     c->smoothed_delay_us += (error > period ? period : error) / 64;
 
-  if (s->has_scr && llabs(observed_us - s->frame_ts_us) <= MILLION)
-    update_clock(c, device_us, observed_us, s->frame_ts_us);
+  if (valid_scr && llabs(observed_us - c->last_frame_us) <= MILLION)
+    update_clock(c, device_us, observed_us, c->last_frame_us);
+  return c->last_frame_us;
+}
+
+static void clear_frame_timing(uvc_stream_handle_t *s)
+{
+  s->has_pts = s->has_scr = 0;
+  s->clock_delay_mf = 0;
+}
+
+/** @internal
+ * @brief Swap the working buffer with the presented buffer and notify consumers
+ */
+static void finish_frame(uvc_stream_handle_t *strmh)
+{
+  if (!strmh->got_bytes)
+  {
+    clear_frame_timing(strmh);
+    return;
+  }
+  int64_t timestamp = frame_time_us(strmh);
+
+  pthread_mutex_lock(&strmh->cb_mutex);
+
+  /* swap the buffers */
+  uint8_t *tmp_buf = strmh->holdbuf;
+  strmh->hold_bytes = strmh->got_bytes;
+  strmh->holdbuf = strmh->outbuf;
+  strmh->outbuf = tmp_buf;
+  strmh->hold_seq = strmh->seq;
+  strmh->hold_frame_ts_us = timestamp;
+
+  pthread_cond_broadcast(&strmh->cb_cond);
+  pthread_mutex_unlock(&strmh->cb_mutex);
+
+  strmh->seq++;
+  strmh->got_bytes = 0;
+  clear_frame_timing(strmh);
 }
 
 /** @internal
@@ -817,16 +825,9 @@ void _uvc_process_payload(uvc_stream_handle_t *strmh, uint8_t *payload, size_t p
 
     if (strmh->fid != (header_info & 1))
     {
-      if (strmh->got_bytes)
-      {
-        _uvc_populate_frame_ts_us(strmh, packet_id);
-        _uvc_swap_buffers(strmh);
-      }
-      else
-        clear_frame_timing(strmh);
+      finish_frame(strmh);
       strmh->fid = header_info & 1;
     }
-    strmh->frame_xfer_len_mf++;
 
     if (header_info & (1 << 2))
     {
@@ -840,28 +841,25 @@ void _uvc_process_payload(uvc_stream_handle_t *strmh, uint8_t *payload, size_t p
 
     if ((header_info & (1 << 3)) && variable_offset + 6 <= header_len)
     {
-      /* Some cameras repeat one STC throughout the frame, others refresh it
-       * per payload. Only count USB time since this STC first appeared. */
+      /* Repeated STCs refer to the first packet carrying that value. */
       uint32_t stc = DW_TO_INT(payload + variable_offset);
       if (!strmh->has_scr || strmh->last_scr != stc)
-        strmh->frame_xfer_len_mf = 1;
+        strmh->clock_delay_mf = 0;
       strmh->has_scr = 1;
       strmh->last_scr = stc;
     }
+    if (!strmh->clock_delay_mf && strmh->packets_per_iso_xfer)
+      strmh->clock_delay_mf = strmh->packets_per_iso_xfer - packet_id + 1;
   }
 
   if (data_len > 0)
   {
     memcpy(strmh->outbuf + strmh->got_bytes, payload + header_len, data_len);
     strmh->got_bytes += data_len;
-
-    if (header_info & (1 << 1))
-    {
-      _uvc_populate_frame_ts_us(strmh, packet_id);
-      /* The EOF bit is set, so publish the complete frame */
-      _uvc_swap_buffers(strmh);
-    }
   }
+
+  if (header_info & (1 << 1))
+    finish_frame(strmh);
 }
 
 /** @internal
@@ -883,9 +881,10 @@ void LIBUSB_CALL _uvc_stream_callback(struct libusb_transfer *transfer)
   {
   case LIBUSB_TRANSFER_COMPLETED:
   {
-    int64_t ticks;
-    get_precise_timestamp(&ticks);
-    strmh->transfer_time_us = get_host_time_us(ticks);
+    strmh->transfer_time_us = host_time_us();
+    /* Count all scheduled slots, including empty and failed packets. */
+    if (strmh->clock_delay_mf)
+      strmh->clock_delay_mf += transfer->num_iso_packets;
     if (transfer->num_iso_packets == 0)
     {
       /* This is a bulk mode transfer, so it just has one payload transfer */
@@ -1209,8 +1208,7 @@ uvc_error_t uvc_stream_start(
   strmh->fid = -1;
   strmh->got_bytes = 0;
   clear_frame_timing(strmh);
-  strmh->hold_pts = 0;
-  strmh->frame_ts_us = strmh->hold_frame_ts_us = 0;
+  strmh->hold_frame_ts_us = 0;
   strmh->packets_per_iso_xfer = 0;
   memset(&strmh->clock, 0, sizeof(strmh->clock));
 
