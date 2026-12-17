@@ -236,6 +236,8 @@ struct uvc_clock_point {
 struct uvc_frame_clock {
   int initialized;
   uint32_t last_pts, rejected_pts;
+  uint32_t last_stc;
+  int have_stc;
   unsigned rejected;
   int64_t last_host_us, last_frame_us;
   int64_t origin_us, ticks, pivot_us;

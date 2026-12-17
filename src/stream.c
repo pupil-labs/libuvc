@@ -658,6 +658,13 @@ static int64_t frame_time_us(uvc_stream_handle_t *s)
   if (!s->cur_ctrl.dwClockFrequency || !period)
     return 0;
 
+  int fresh_scr = s->has_scr && (!c->have_stc || s->last_scr != c->last_stc);
+  if (fresh_scr)
+  {
+    c->last_stc = s->last_scr;
+    c->have_stc = 1;
+  }
+
   int64_t next = s->hold_frame_ts_us + period;
   if (!s->has_pts)
   {
@@ -671,7 +678,7 @@ static int64_t frame_time_us(uvc_stream_handle_t *s)
   if (offset > INT32_MAX)
     offset -= INT64_C(1) << 32;
   int64_t offset_us = get_dev_time_us(s, offset);
-  int valid_scr = s->has_scr && llabs(offset_us) <= 2 * period;
+  int valid_scr = fresh_scr && llabs(offset_us) <= 2 * period;
   int64_t observed_us = s->transfer_time_us - s->clock_delay_mf * 125 +
                         (valid_scr ? offset_us : 0);
 

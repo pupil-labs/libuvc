@@ -36,8 +36,10 @@ as fast as negotiated can stay in interpolation indefinitely.
 
 When the camera supplies source clock references (SCR), libuvc estimates drift
 from packet timing and the difference between PTS and the device clock in SCR.
-An SCR more than two frame intervals from PTS is ignored. USB time includes
-empty and failed slots since the first packet carrying the current clock value.
+If successive frames repeat the same device clock value (STC), only the first
+can update the clock estimate. Frame spacing still follows PTS. An SCR more
+than two frame intervals from PTS is ignored. USB time includes empty and
+failed slots since the first packet carrying the current clock value.
 After the first median at 0.5 seconds, libuvc uses 2-second windows
 during startup and 10-second windows once the history is full. Corrections affect
 future frame intervals only and are limited to 250 ppm. Without SCR, the

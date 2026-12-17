@@ -205,6 +205,19 @@ static void bad_scr(void)
   }
 }
 
+static void repeated_scr(void)
+{
+  setup(48000000, 50000);
+  for (uint32_t i = 0; i < 4000; ++i) {
+    uint32_t pts = i * 240000;
+    uint32_t stc = (i - i % 13) * 240000;
+    CHECK(frame(BOTH, pts, stc, i * 5000) == i * 5000);
+    if (!i) CHECK(stream.clock.samples == 1);
+  }
+  CHECK(stream.clock.points > 0);
+  teardown();
+}
+
 static void discontinuity(void)
 {
   const int shifts[] = {100000, -100000, 1000000, -1000000, 1100000, -1100000, -5000000};
@@ -414,6 +427,7 @@ int main(int argc, char **argv)
   else if (!strcmp(argv[1], "slots")) iso_slots();
   else if (!strcmp(argv[1], "eof")) header_eof();
   else if (!strcmp(argv[1], "bad_scr")) bad_scr();
+  else if (!strcmp(argv[1], "repeated_scr")) repeated_scr();
   else if (!strcmp(argv[1], "discontinuity")) discontinuity();
   else if (!strcmp(argv[1], "rollover")) rollover();
   else if (!strcmp(argv[1], "missing")) missing();
