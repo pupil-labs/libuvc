@@ -39,7 +39,6 @@
 #include "libuvc/libuvc.h"
 #include "libuvc/libuvc_internal.h"
 #include "errno.h"
-#include "math.h"
 #ifdef __APPLE__
 #include "time_mac.h"
 #endif
@@ -49,8 +48,6 @@
 #ifdef _WIN32
 #include "time_windows.h"
 #endif
-
-#define ABS(x) (((x) > 0) ? (x) : -(x))
 
 uvc_frame_desc_t *uvc_find_frame_desc_stream(uvc_stream_handle_t *strmh,
                                              uint16_t format_id, uint16_t frame_id);
@@ -482,139 +479,281 @@ uvc_error_t uvc_probe_stream_ctrl(
   return UVC_SUCCESS;
 }
 
+static int64_t get_dev_time_us(const uvc_stream_handle_t *strmh, int64_t dev_ticks)
+{
+  /* Multiplying all ticks by 1,000,000 overflows after 28.5 h at 90 MHz. */
+  int64_t hz = strmh->cur_ctrl.dwClockFrequency;
+  int64_t remainder = (dev_ticks % hz) * MILLION;
+  int64_t rounding = dev_ticks < 0 ? -hz / 2 : hz / 2;
+  return (dev_ticks / hz) * MILLION + (remainder + rounding) / hz;
+}
+
+static int64_t host_time_us(void)
+{
+#ifdef _WIN32
+  LARGE_INTEGER ticks, freq;
+  QueryPerformanceCounter(&ticks);
+  QueryPerformanceFrequency(&freq);
+  return (ticks.QuadPart / freq.QuadPart) * MILLION +
+      (ticks.QuadPart % freq.QuadPart) * MILLION / freq.QuadPart;
+#elif defined(__APPLE__)
+  mach_timebase_info_data_t timebase;
+  mach_timebase_info(&timebase);
+  return mach_ticks_to_us(mach_absolute_time(), timebase);
+#else
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (int64_t)ts.tv_sec * MILLION + ts.tv_nsec / 1000;
+#endif
+}
+
+#define CLOCK_WINDOW_US (10 * MILLION)
+
+static int compare_double(const void *a, const void *b)
+{
+  double x = *(const double *)a, y = *(const double *)b;
+  return (x > y) - (x < y);
+}
+
+static double median(double *values, unsigned count)
+{
+  qsort(values, count, sizeof(*values), compare_double);
+  return (values[(count - 1) / 2] + values[count / 2]) / 2;
+}
+
+static double limit_rate(double rate)
+{
+  const double limit = 250e-6;
+  return rate < -limit ? -limit : rate > limit ? limit : rate;
+}
+
+static int64_t clock_window_us(unsigned points)
+{
+  /* Fill the rate history quickly before switching to longer windows. */
+  if (!points)
+    return MILLION / 2;
+  return points < UVC_CLOCK_POINTS ? 2 * MILLION : CLOCK_WINDOW_US;
+}
+
+/* Fit host minus nominal device time. A delayed transfer should have little
+ * influence on a window, and one bad window should not set the clock rate. */
+static void update_clock(struct uvc_frame_clock *c, int64_t device_us,
+                         int64_t observed_us, int64_t frame_us)
+{
+  if (!c->samples || device_us - c->window_start_us > 2 * CLOCK_WINDOW_US)
+  {
+    c->window_start_us = device_us;
+    c->elapsed_sum = c->samples = 0;
+  }
+  int64_t elapsed = device_us - c->window_start_us;
+  if (c->samples < UVC_CLOCK_SAMPLES)
+  {
+    c->offsets[c->samples++] = observed_us - device_us;
+    c->elapsed_sum += elapsed;
+  }
+  if (elapsed < clock_window_us(c->points) || c->samples < 3)
+    return;
+
+  struct uvc_clock_point *p = c->history;
+  if (c->points == UVC_CLOCK_POINTS)
+  {
+    c->points--;
+    memmove(p, p + 1, c->points * sizeof(*p));
+  }
+  p[c->points].device_us = c->window_start_us + c->elapsed_sum / c->samples;
+  p[c->points].offset_us = median(c->offsets, c->samples);
+  c->points++;
+  c->samples = 0;
+
+  double slopes[UVC_CLOCK_POINTS * (UVC_CLOCK_POINTS - 1) / 2];
+  unsigned count = 0;
+  for (unsigned i = 0; i < c->points; ++i)
+    for (unsigned j = i + 1; j < c->points; ++j)
+    {
+      int64_t dt = p[j].device_us - p[i].device_us;
+      if (dt > 3 * MILLION)
+        slopes[count++] = (p[j].offset_us - p[i].offset_us) / dt;
+    }
+  if (count)
+    c->rate = limit_rate(median(slopes, count));
+
+  double projected[UVC_CLOCK_POINTS];
+  for (unsigned i = 0; i < c->points; ++i)
+    projected[i] = p[i].offset_us + c->rate * (device_us - p[i].device_us);
+
+  /* Pivot at the timestamp already assigned. Ease into the startup median
+   * without buffering frames. Stop slewing even if SCR subsequently vanishes. */
+  c->origin_us = frame_us - device_us;
+  c->pivot_us = device_us;
+  double error = median(projected, c->points) - c->origin_us;
+  c->slew = limit_rate(c->rate + error / clock_window_us(c->points)) - c->rate;
+}
+
+static int64_t elapsed_ticks(const uvc_stream_handle_t *s, int64_t elapsed_us)
+{
+  const int64_t wrap = INT64_C(1) << 32;
+  int64_t hz = s->cur_ctrl.dwClockFrequency;
+  int64_t expected = elapsed_us / MILLION * hz + elapsed_us % MILLION * hz / MILLION;
+  int64_t ticks = (uint32_t)(s->pts - s->clock.last_pts);
+  /* Host time resolves only whole 32-bit periods missing from the device delta. */
+  if (expected > ticks)
+    ticks += (expected - ticks + wrap / 2) / wrap * wrap;
+  return ticks;
+}
+
+static int64_t predict_frame_us(const struct uvc_frame_clock *c, int64_t device_us)
+{
+  int64_t dt = device_us - c->pivot_us;
+  int64_t window = clock_window_us(c->points);
+  double correction = c->rate * dt + c->slew * (dt < window ? dt : window);
+  return c->origin_us + device_us +
+      (int64_t)(correction + (correction < 0 ? -0.5 : 0.5));
+}
+
+static int accept_frame(uvc_stream_handle_t *s, int64_t period,
+                        int64_t elapsed, int64_t candidate)
+{
+  struct uvc_frame_clock *c = &s->clock;
+  int64_t step = candidate - s->hold_frame_ts_us;
+  if (step < (period + 1) / 2)
+  {
+    /* Long interpolation can outrun a slow device. Allow 1000 ppm of drift. */
+    int64_t interpolated = s->hold_frame_ts_us - c->last_frame_us;
+    int64_t drift = period - step;
+    if (drift > interpolated / 1000)
+      return 0;
+    c->origin_us += drift;
+    candidate += drift;
+  }
+  else if (step > period + period / 2)
+  {
+    /* A callback burst can drain earlier USB backlog faster than real time. */
+    int64_t backlog = c->last_host_us - c->last_frame_us - c->smoothed_delay_us;
+    int64_t allowance = period / 2 + elapsed / 1000;
+    if (backlog > 0)
+      allowance += backlog;
+    if (candidate - c->last_frame_us > elapsed + allowance)
+      return 0;
+  }
+  c->last_frame_us = candidate;
+  return 1;
+}
+
+/* A reset counter still advances at the frame cadence. Wait for five such
+ * readings so an isolated corrupt or repeated PTS cannot move the origin. */
+static int counter_restarted(uvc_stream_handle_t *s, int64_t period)
+{
+  struct uvc_frame_clock *c = &s->clock;
+  int64_t delta = get_dev_time_us(s, (uint32_t)(s->pts - c->rejected_pts));
+  c->rejected_pts = s->pts;
+  if (llabs(delta - period) > period / 8)
+    c->rejected = 0;
+  return ++c->rejected >= 5;
+}
+
+static int64_t frame_time_us(uvc_stream_handle_t *s)
+{
+  struct uvc_frame_clock *c = &s->clock;
+  int64_t period = (s->cur_ctrl.dwFrameInterval + 5LL) / 10;
+  if (!s->cur_ctrl.dwClockFrequency || !period)
+    return 0;
+
+  int fresh_scr = s->has_scr && (!c->have_stc || s->last_scr != c->last_stc);
+  if (fresh_scr)
+  {
+    c->last_stc = s->last_scr;
+    c->have_stc = 1;
+  }
+
+  int64_t next = s->hold_frame_ts_us + period;
+  if (!s->has_pts)
+  {
+    c->rejected = 0;
+    return c->initialized ? next : 0;
+  }
+
+  /* Both counters can wrap inside a frame. Ignore a stale SCR rather than
+   * letting it set the origin for the entire stream. */
+  int64_t offset = s->has_scr ? (uint32_t)(s->pts - s->last_scr) : 0;
+  if (offset > INT32_MAX)
+    offset -= INT64_C(1) << 32;
+  int64_t offset_us = get_dev_time_us(s, offset);
+  int valid_scr = fresh_scr && llabs(offset_us) <= 2 * period;
+  int64_t observed_us = s->transfer_time_us - s->clock_delay_mf * 125 +
+                        (valid_scr ? offset_us : 0);
+
+  int64_t device_us = 0;
+  if (!c->initialized)
+  {
+    c->initialized = 1;
+    c->last_frame_us = c->origin_us = observed_us;
+    c->smoothed_delay_us = s->transfer_time_us - observed_us;
+  }
+  else
+  {
+    int64_t elapsed = s->transfer_time_us - c->last_host_us;
+    int64_t ticks = c->ticks + elapsed_ticks(s, elapsed);
+    device_us = get_dev_time_us(s, ticks);
+    if (accept_frame(s, period, elapsed, predict_frame_us(c, device_us)))
+      c->ticks = ticks;
+    else
+    {
+      if (!counter_restarted(s, period))
+        return next;
+      /* Preserve the learned rate and continuity across the new PTS epoch. */
+      c->origin_us = c->last_frame_us = next;
+      c->samples = c->points = 0;
+      c->ticks = c->pivot_us = device_us = 0;
+      c->slew = 0;
+    }
+  }
+
+  c->rejected = 0;
+  c->last_pts = s->pts;
+  c->last_host_us = s->transfer_time_us;
+  int64_t error = c->last_host_us - c->last_frame_us - c->smoothed_delay_us;
+  if (llabs(error) <= MILLION)
+    c->smoothed_delay_us += (error > period ? period : error) / 64;
+
+  if (valid_scr && llabs(observed_us - c->last_frame_us) <= MILLION)
+    update_clock(c, device_us, observed_us, c->last_frame_us);
+  return c->last_frame_us;
+}
+
+static void clear_frame_timing(uvc_stream_handle_t *s)
+{
+  s->has_pts = s->has_scr = 0;
+  s->clock_delay_mf = 0;
+}
+
 /** @internal
  * @brief Swap the working buffer with the presented buffer and notify consumers
  */
-void _uvc_swap_buffers(uvc_stream_handle_t *strmh)
+static void finish_frame(uvc_stream_handle_t *strmh)
 {
-  uint8_t *tmp_buf;
+  if (!strmh->got_bytes)
+  {
+    clear_frame_timing(strmh);
+    return;
+  }
+  int64_t timestamp = frame_time_us(strmh);
 
   pthread_mutex_lock(&strmh->cb_mutex);
 
   /* swap the buffers */
-  tmp_buf = strmh->holdbuf;
+  uint8_t *tmp_buf = strmh->holdbuf;
   strmh->hold_bytes = strmh->got_bytes;
   strmh->holdbuf = strmh->outbuf;
   strmh->outbuf = tmp_buf;
-  strmh->hold_last_scr = strmh->last_scr;
-  strmh->hold_pts = strmh->pts;
   strmh->hold_seq = strmh->seq;
-  strmh->hold_frame_ts_us = strmh->frame_ts_us;
+  strmh->hold_frame_ts_us = timestamp;
 
   pthread_cond_broadcast(&strmh->cb_cond);
   pthread_mutex_unlock(&strmh->cb_mutex);
 
   strmh->seq++;
   strmh->got_bytes = 0;
-  strmh->last_scr = 0;
-  strmh->pts = 0;
-}
-
-void get_precise_timestamp_freq(int64_t *perf_freq)
-{
-#ifdef WIN32
-  LARGE_INTEGER li;
-  QueryPerformanceFrequency(&li);
-  perf_freq = li.QuadPart;
-#elif __linux__
-  *perf_freq = MILLION;
-#endif
-}
-
-extern inline int64_t get_dev_time_us(uvc_stream_handle_t *strmh, int64_t dev_ticks)
-{
-  int64_t time_us = ((int64_t)dev_ticks * MILLION + (strmh->corrected_clock_freq >> 1)) / strmh->corrected_clock_freq;
-
-  return time_us;
-}
-
-extern inline int64_t get_host_time_us(int64_t ts)
-{
-#ifndef __APPLE__
-  int64_t freq;
-  get_precise_timestamp_freq(&freq);
-
-  int64_t time_us = (ts * MILLION) / freq;
-#else
-  mach_timebase_info_data_t timebase;
-  mach_timebase_info(&timebase);
-
-  int64_t time_us = mach_ticks_to_us(ts, timebase);
-#endif
-  return time_us;
-}
-void get_precise_timestamp(int64_t *ts)
-{
-#ifdef WIN32
-  LARGE_INTEGER li;
-  QueryPerformanceCounter(&li);
-  *ts = li.QuadPart;
-#elif __linux__
-  struct timespec tspec;
-  clock_gettime(CLOCK_MONOTONIC, &tspec);
-  *ts = tspec.tv_sec * MILLION + tspec.tv_nsec / 1000;
-#elif __APPLE__
-  *ts = mach_absolute_time();
-#endif
-}
-
-/** @internal
- * @brief Populate frame_ts_us if possible
- */
-void _uvc_populate_frame_ts_us(uvc_stream_handle_t *strmh, int packet_id)
-{
-  if (!strmh->dev_clk_start_host_us)
-  {
-    int64_t frame_end_time_us = get_dev_time_us(strmh, strmh->last_scr);
-    int64_t frame_end_time_host_us = get_host_time_us(strmh->last_iso_ts_us);
-    frame_end_time_host_us -= (strmh->frame_xfer_len_mf + strmh->packets_per_iso_xfer - packet_id) * 125;
-    frame_end_time_host_us -= frame_end_time_us;
-    strmh->dev_clk_start_host_us = frame_end_time_host_us;
-  }
-  else
-  {
-    const int first_measure_int = 30 * (10000000L / strmh->cur_ctrl.dwFrameInterval);
-    int64_t pts = strmh->pts;
-    if (strmh->pts < strmh->hold_pts)
-    {
-      strmh->pts_time_base += 1LL << 32; // get_dev_time_us(strmh, (1LL << 32));
-    }
-    strmh->frame_ts_us = strmh->dev_clk_start_host_us + get_dev_time_us(strmh, strmh->pts_time_base + pts);
-    int64_t host_ts;
-    get_precise_timestamp(&host_ts);
-    int64_t host_ts_us = get_host_time_us(host_ts);
-    int64_t time_diff = host_ts_us - strmh->frame_ts_us;
-    strmh->avg_diff += time_diff;
-
-    if (!((strmh->seq + 1) % first_measure_int))
-    {
-      strmh->avg_diff /= first_measure_int;
-      if (!strmh->initial_avg_diff_set)
-      {
-        strmh->initial_avg_diff = strmh->avg_diff;
-        strmh->initial_host_ts = host_ts_us;
-        strmh->initial_avg_diff_set = 1;
-      }
-      else
-      {
-        strmh->diff_measures++;
-        int64_t diff_incr = strmh->avg_diff - strmh->initial_avg_diff;
-        int64_t td = host_ts_us - strmh->initial_host_ts;
-        double slope = (double)diff_incr / td;
-        // printf("**** After %d frames, avg_diff = %lld, slope=%f\n", strmh->seq+1, strmh->avg_diff, slope);
-        if (strmh->diff_measures > 10 && fabs(slope) > 0.0000005 /* 0.000005*/)
-        {
-          strmh->corrected_clock_freq *= 1.0 - slope;
-          strmh->initial_avg_diff_set = 0;
-          printf("*** Correcting clock frequency to %llu\n", strmh->corrected_clock_freq);
-        }
-      }
-      strmh->avg_diff = 0;
-    }
-    // if (!((strmh->seq+1) % 60)) {
-    //	printf("host_ts - frame_time = %lld\n", time_diff);
-    // }
-  }
+  clear_frame_timing(strmh);
 }
 
 /** @internal
@@ -691,51 +830,43 @@ void _uvc_process_payload(uvc_stream_handle_t *strmh, uint8_t *payload, size_t p
       return;
     }
 
-    if (strmh->fid != (header_info & 1) && strmh->got_bytes != 0)
+    if (strmh->fid != (header_info & 1))
     {
-      _uvc_populate_frame_ts_us(strmh, packet_id);
-      /* The frame ID bit was flipped, but we have image data sitting
-         around from prior transfers. This means the camera didn't send
-         an EOF for the last transfer of the previous frame. */
-      _uvc_swap_buffers(strmh);
+      finish_frame(strmh);
+      strmh->fid = header_info & 1;
     }
-
-    if (strmh->fid > -1 && (strmh->fid != (header_info & 1)))
-    {
-      strmh->frame_xfer_len_mf = 0;
-    }
-    if (strmh->frame_xfer_len_mf > -1)
-    {
-      strmh->frame_xfer_len_mf++;
-    }
-    strmh->fid = header_info & 1;
 
     if (header_info & (1 << 2))
     {
-      strmh->pts = DW_TO_INT(payload + variable_offset);
+      if (variable_offset + 4 <= header_len)
+      {
+        strmh->pts = DW_TO_INT(payload + variable_offset);
+        strmh->has_pts = 1;
+      }
       variable_offset += 4;
     }
 
-    if (header_info & (1 << 3))
+    if ((header_info & (1 << 3)) && variable_offset + 6 <= header_len)
     {
-      /** @todo read the SOF token counter */
-      strmh->last_scr = DW_TO_INT(payload + variable_offset);
-      variable_offset += 6;
+      /* Repeated STCs refer to the first packet carrying that value. */
+      uint32_t stc = DW_TO_INT(payload + variable_offset);
+      if (!strmh->has_scr || strmh->last_scr != stc)
+        strmh->clock_delay_mf = 0;
+      strmh->has_scr = 1;
+      strmh->last_scr = stc;
     }
+    if (!strmh->clock_delay_mf && strmh->packets_per_iso_xfer)
+      strmh->clock_delay_mf = strmh->packets_per_iso_xfer - packet_id + 1;
   }
 
   if (data_len > 0)
   {
     memcpy(strmh->outbuf + strmh->got_bytes, payload + header_len, data_len);
     strmh->got_bytes += data_len;
-
-    if (header_info & (1 << 1))
-    {
-      _uvc_populate_frame_ts_us(strmh, packet_id);
-      /* The EOF bit is set, so publish the complete frame */
-      _uvc_swap_buffers(strmh);
-    }
   }
+
+  if (header_info & (1 << 1))
+    finish_frame(strmh);
 }
 
 /** @internal
@@ -756,6 +887,11 @@ void LIBUSB_CALL _uvc_stream_callback(struct libusb_transfer *transfer)
   switch (transfer->status)
   {
   case LIBUSB_TRANSFER_COMPLETED:
+  {
+    strmh->transfer_time_us = host_time_us();
+    /* Count all scheduled slots, including empty and failed packets. */
+    if (strmh->clock_delay_mf)
+      strmh->clock_delay_mf += transfer->num_iso_packets;
     if (transfer->num_iso_packets == 0)
     {
       /* This is a bulk mode transfer, so it just has one payload transfer */
@@ -763,7 +899,6 @@ void LIBUSB_CALL _uvc_stream_callback(struct libusb_transfer *transfer)
     }
     else
     {
-      get_precise_timestamp(&strmh->last_iso_ts_us);
       /* This is an isochronous mode transfer, so each packet has a payload transfer */
       int packet_id;
 
@@ -786,6 +921,7 @@ void LIBUSB_CALL _uvc_stream_callback(struct libusb_transfer *transfer)
       }
     }
     break;
+  }
   case LIBUSB_TRANSFER_CANCELLED:
   case LIBUSB_TRANSFER_ERROR:
   case LIBUSB_TRANSFER_NO_DEVICE:
@@ -1077,13 +1213,11 @@ uvc_error_t uvc_stream_start(
   strmh->running = 1;
   strmh->seq = 1;
   strmh->fid = -1;
-  strmh->pts = 0;
-  strmh->last_scr = 0;
-  strmh->dev_clk_start_host_us = 0;
-  strmh->frame_xfer_len_mf = 0;
-  strmh->pts_time_base = 0;
-  strmh->initial_avg_diff = 0;
-  strmh->initial_avg_diff_set = 0;
+  strmh->got_bytes = 0;
+  clear_frame_timing(strmh);
+  strmh->hold_frame_ts_us = 0;
+  strmh->packets_per_iso_xfer = 0;
+  memset(&strmh->clock, 0, sizeof(strmh->clock));
 
   frame_desc = uvc_find_frame_desc_stream(strmh, ctrl->bFormatIndex, ctrl->bFrameIndex);
   if (!frame_desc)
@@ -1229,9 +1363,7 @@ uvc_error_t uvc_stream_start(
         "!!! Packets per transfer = %lu frameInterval = %u\n",
         packets_per_transfer, strmh->cur_ctrl.dwFrameInterval);
 
-    strmh->corrected_clock_freq = strmh->cur_ctrl.dwClockFrequency;
     UVC_DEBUG("!!! dwClockFrequency = %i", strmh->cur_ctrl.dwClockFrequency);
-    UVC_DEBUG("!!! corrected_clock_freq = %i", strmh->corrected_clock_freq);
     /* Set up the transfers */
     for (transfer_id = 0; transfer_id < LIBUVC_NUM_TRANSFER_BUFS; ++transfer_id)
     {

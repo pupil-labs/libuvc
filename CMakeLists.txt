@@ -164,5 +164,10 @@ write_basic_package_version_file(
   COMPATIBILITY SameMajorVersion
 )
 
-enable_testing()
-add_subdirectory(tests)
+if(PROJECT_IS_TOP_LEVEL)
+  option(BUILD_TESTING "Build libuvc tests" ON)
+endif()
+if(BUILD_TESTING)
+  enable_testing()
+  add_subdirectory(tests)
+endif()

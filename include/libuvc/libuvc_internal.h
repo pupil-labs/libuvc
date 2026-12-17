@@ -14,9 +14,8 @@
 #include <libusb.h>
 #include "utlist.h"
 
-#define DEBUG_PTS_LEN (60 * 200)
-/** Converts an unaligned four-byte little-endian integer into an int32 */
-#define DW_TO_INT(p) ((p)[0] | ((p)[1] << 8) | ((p)[2] << 16) | ((p)[3] << 24))
+/** Converts an unaligned four-byte little-endian integer into a uint32 */
+#define DW_TO_INT(p) ((p)[0] | ((p)[1] << 8) | ((p)[2] << 16) | ((uint32_t)(p)[3] << 24))
 /** Converts an unaligned two-byte little-endian integer into an int16 */
 #define SW_TO_SHORT(p) ((p)[0] | ((p)[1] << 8))
 /** Converts an int16 into an unaligned two-byte little-endian integer */
@@ -226,6 +225,30 @@ typedef struct uvc_device_info {
 
 #define LIBUVC_XFER_BUF_SIZE	( 16 * 1024 * 1024 )
 
+#define UVC_CLOCK_SAMPLES 2048  /* 10 seconds at 200 fps */
+#define UVC_CLOCK_POINTS 7
+
+struct uvc_clock_point {
+  int64_t device_us;
+  double offset_us;
+};
+
+struct uvc_frame_clock {
+  int initialized;
+  uint32_t last_pts, rejected_pts;
+  uint32_t last_stc;
+  int have_stc;
+  unsigned rejected;
+  int64_t last_host_us, last_frame_us;
+  int64_t origin_us, ticks, pivot_us;
+  int64_t smoothed_delay_us;
+  double rate, slew;
+  int64_t window_start_us, elapsed_sum;
+  unsigned samples, points;
+  double offsets[UVC_CLOCK_SAMPLES];
+  struct uvc_clock_point history[UVC_CLOCK_POINTS];
+};
+
 struct uvc_stream_handle {
   struct uvc_device_handle *devh;
   struct uvc_stream_handle *prev, *next;
@@ -240,8 +263,7 @@ struct uvc_stream_handle {
    * lock on cb_mutex (probably signaled with cb_cond) */
   int8_t fid;
   uint32_t seq, hold_seq;
-  uint32_t pts, hold_pts;
-  uint32_t last_scr, hold_last_scr;
+  uint32_t pts, last_scr;
   size_t got_bytes, hold_bytes;
   uint8_t *outbuf, *holdbuf;
   pthread_mutex_t cb_mutex;
@@ -255,25 +277,12 @@ struct uvc_stream_handle {
   struct uvc_frame frame;
   enum uvc_frame_format frame_format;
   int flying_xfers;
-  /** Start time of device clock in host time, in us */
-  int64_t  dev_clk_start_host_us;
-  int64_t last_iso_ts_us;
-  int64_t frame_ts_us;
+  struct uvc_frame_clock clock;
+  uint8_t has_pts, has_scr;
+  int64_t transfer_time_us;
   int64_t hold_frame_ts_us;
-  int64_t pts_time_base;
-  /** Transfer duration of frame in microframes */
-  int frame_xfer_len_mf;
+  int64_t clock_delay_mf;
   int packets_per_iso_xfer;
-  int64_t pts_diff[DEBUG_PTS_LEN];
-  int pts_start;
-  int pts_end;
-  int64_t trts, hold_trts;
-  int64_t avg_diff;
-  int64_t initial_avg_diff;
-  int initial_avg_diff_set;
-  int64_t initial_host_ts;
-  int64_t diff_measures;
-  uint64_t corrected_clock_freq;
 };
 
 /** Handle on an open UVC device
